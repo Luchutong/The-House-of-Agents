@@ -3,6 +3,7 @@ import {
   Moon,
   PanelLeft,
   PanelRight,
+  Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -21,6 +22,7 @@ interface TopBarProps {
   terminalOpen: boolean;
   onToggleTerminal: () => void;
   onOpenApprovals: () => void;
+  onOpenCommandPalette: () => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
 }
@@ -33,6 +35,7 @@ export function TopBar({
   terminalOpen,
   onToggleTerminal,
   onOpenApprovals,
+  onOpenCommandPalette,
   theme,
   onToggleTheme,
 }: TopBarProps) {
@@ -89,6 +92,17 @@ export function TopBar({
 
       {/* Right: compact runtime telemetry, approval inbox, view toggles, settings */}
       <div className="titlebar-no-drag flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          title="打开全局命令面板 (Ctrl+K)"
+          className="hidden items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)] cursor-pointer lg:inline-flex"
+        >
+          <Search className="h-3 w-3" />
+          <span>快速跳转</span>
+          <kbd className="rounded bg-[var(--canvas)] px-1 py-0.5 font-mono-code text-[9.5px] opacity-80">Ctrl+K</kbd>
+        </button>
+
         <button
           type="button"
           onClick={() => settings("environment")}
@@ -160,7 +174,7 @@ export function TopBar({
           variant="ghost-muted"
           size="icon"
           onClick={() => settings("models")}
-          title="全局设置 (Ctrl+K)"
+          title="全局设置 (Ctrl+,)"
         >
           <Settings className="h-4 w-4" />
         </Button>

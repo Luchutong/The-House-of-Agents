@@ -170,7 +170,7 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
       return handler(input, params);
     });
   };
-  const { health, bootstrap, fsBrowse, fsMkdir, groups, workspaces, sessions, models, mcpServers, approvals } = API_ROUTES;
+  const { health, bootstrap, environment, fsBrowse, fsMkdir, groups, workspaces, sessions, models, mcpServers, approvals } = API_ROUTES;
   const group = groups + "/:id";
   const workspace = workspaces + "/:id";
   const session = sessions + "/:id";
@@ -179,6 +179,10 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
 
   route("GET", health, () => runtime.health());
   route("GET", bootstrap, () => runtime.bootstrap());
+  withInput("POST", environment + "/agents/check-updates", object({ agentType: optional(agentType), force: optional(bool) }),
+    data => runtime.checkAgentUpdates(data));
+  route("POST", environment + "/agents/:agentType/update", (_, [type]) => runtime.updateAgent(agentType(type, "agent type")));
+  route("POST", environment + "/agents/:agentType/install", (_, [type]) => runtime.installAgent(agentType(type, "agent type")));
   route("GET", fsBrowse, (_, __, url) =>
     browseLinuxDirectory(url.searchParams.get("path") ?? undefined, url.searchParams.get("hidden") === "1"));
   withInput("POST", fsMkdir, object({ parentPath: string, name: string }), data =>
@@ -223,6 +227,12 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
   route("POST", session + "/audit-mcp", (_, [id]) => runtime.auditSessionMcp(id!));
   withInput("POST", session + "/messages", object({ content: string, allowUnauthorizedProjectMcp: optional(bool) }),
     (data, [id]) => runtime.sendMessage(id!, data));
+  withInput("POST", session + "/queue", object({ content: string }),
+    (data, [id]) => runtime.queueMessage(id!, data));
+  withInput("PATCH", session + "/queue/:itemId", object({ content: optional(string), direction: optional(oneOf(["up", "down"] as const)) }),
+    (data, [id, itemId]) => runtime.updateQueuedMessage(id!, itemId!, data));
+  route("DELETE", session + "/queue/:itemId", (_, [id, itemId]) => runtime.deleteQueuedMessage(id!, itemId!));
+  route("POST", session + "/queue/:itemId/promote", (_, [id, itemId]) => runtime.promoteQueuedMessage(id!, itemId!));
   route("POST", session + "/cancel", (_, [id]) => runtime.cancelSession(id!));
   withInput("POST", session + "/fork", object({ title: optional(string), isSideChat: optional(bool),
     initialMessage: optional(string), allowUnauthorizedProjectMcp: optional(bool) }),

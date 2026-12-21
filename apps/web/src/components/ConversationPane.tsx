@@ -1,11 +1,14 @@
 import {
   AlertTriangle,
   ArrowUp,
+  Bookmark,
+  BookmarkPlus,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock3,
   Copy,
   Cpu,
   FolderOpen,
@@ -33,6 +36,7 @@ import {
   type ApprovalRequest,
   type McpVerificationReport,
   type PendingSessionConfig,
+  type QueuedSessionMessage,
   type ReasoningEffort,
   type SessionMcpOverride,
   type SessionMessage,
@@ -47,10 +51,18 @@ import {
   type ComposerCommandItem,
   type ComposerTrigger,
 } from "../lib/composerCommands";
+import {
+  createPromptStashEntry,
+  loadPromptStash,
+  savePromptStash,
+  type PromptStashEntry,
+} from "../lib/draftStash";
 import { agentName, approvalModeLabel, protocolLabel, reasoningLabel, useWorkbench } from "../state";
 import { ComposerCommandMenu } from "./ComposerCommandMenu";
+import { ComposerStashMenu } from "./ComposerStashMenu";
+import { QueuedMessagesBar } from "./QueuedMessagesBar";
 import { TimelineMinimap } from "./TimelineMinimap";
-import { ToolWorkLog } from "./ToolWorkLog";
+import { LiveWorkingBar, ToolWorkLog } from "./ToolWorkLog";
 import {
   Badge,
   Button,
@@ -125,6 +137,8 @@ export function ConversationPane() {
     policies,
     skills,
     drafts,
+    draftRevisions,
+    setSessionDraft,
     settings,
     select,
     openRightPanel,
@@ -153,7 +167,13 @@ export function ConversationPane() {
     message: string;
     pending?: PendingSessionConfig;
   } | null>(null);
-  const [unauthorizedAlert, setUnauthorizedAlert] = useState<McpVerificationReport | null>(null);
+  const [unauthorizedAlert, setUnauthorizedAlert] = useState<{
+    report: McpVerificationReport;
+    queueItemId?: string;
+    draftRevision?: number;
+  } | null>(null);
+  const composerSessionId = useRef(session?.id);
+  composerSessionId.current = session?.id;
 
   // Slash & @mention command palette state
   const [commandMenuDismissed, setCommandMenuDismissed] = useState(false);
@@ -166,6 +186,12 @@ export function ConversationPane() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCursor, setSearchCursor] = useState(0);
   const [flashedMsgId, setFlashedMsgId] = useState<string | null>(null);
+
+  // Follow-up queue, Prompt Stash & Agent Status Banner state
+  const [busyQueueItemId, setBusyQueueItemId] = useState<string | null>(null);
+  const [stashEntries, setStashEntries] = useState<PromptStashEntry[]>(() => loadPromptStash());
+  const [stashOpen, setStashOpen] = useState(false);
+  const [dismissedAgentBannerKey, setDismissedAgentBannerKey] = useState<string | null>(null);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const messageElementsRef = useRef(new Map<string, HTMLElement>());
@@ -197,7 +223,7 @@ export function ConversationPane() {
         const start = el ? el.selectionStart : prev.length;
         const end = el ? el.selectionEnd : prev.length;
         const next = `${prev.slice(0, start)}${snippet}${prev.slice(end)}`;
-        if (session) drafts.set(session.id, next);
+        if (session) setSessionDraft(session.id, next);
         const nextPos = start + snippet.length;
         setCursorPos(nextPos);
         requestAnimationFrame(() => {
@@ -208,7 +234,7 @@ export function ConversationPane() {
       });
     });
     return () => registerComposerInserter(null);
-  }, [registerComposerInserter, session, drafts]);
+  }, [registerComposerInserter, session, setSessionDraft]);
 
   // Ctrl/Cmd+F opens in-conversation quick search
   useEffect(() => {
@@ -239,10 +265,19 @@ export function ConversationPane() {
   }, [openMenu]);
 
   // Auto-scroll message stream only when user is near bottom
+  const lastMsg = messages.at(-1);
   useEffect(() => {
     const el = scrollerRef.current;
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages.length, messages.at(-1)?.content.length, detail?.approvals.length]);
+  }, [
+    messages.length,
+    lastMsg?.content.length,
+    lastMsg?.thinking?.length,
+    lastMsg?.toolCalls.length,
+    detail?.activity?.updatedAt,
+    detail?.approvals.length,
+    sending,
+  ]);
 
   // Auto-grow textarea
   useEffect(() => {
@@ -359,19 +394,134 @@ export function ConversationPane() {
   );
 
   const activeReport =
-    unauthorizedAlert ?? (detail?.mcpReport?.verificationStatus === "unauthorized_detected" ? detail.mcpReport : null);
+    unauthorizedAlert?.report ?? (detail?.mcpReport?.verificationStatus === "unauthorized_detected" ? detail.mcpReport : null);
 
   const handleDraftChange = (val: string, nextCursor?: number) => {
     setDraft(val);
     setCursorPos(nextCursor ?? val.length);
     setCommandMenuDismissed(false);
-    if (session) drafts.set(session.id, val);
+    if (session) setSessionDraft(session.id, val);
   };
 
   const clearDraft = () => {
     setDraft("");
     setCursorPos(0);
-    if (session) drafts.delete(session.id);
+    if (session) setSessionDraft(session.id, "");
+  };
+
+  const persistStash = (entries: PromptStashEntry[]) => {
+    if (!savePromptStash(entries)) {
+      report("无法保存暂存。请检查本地存储空间，或缩短草稿、删除已有暂存后重试。");
+      return false;
+    }
+    setStashEntries(entries);
+    return true;
+  };
+
+  const handleStashCurrentDraft = () => {
+    if (!draft.trim()) return;
+    const entry = createPromptStashEntry(draft, session);
+    if (!persistStash([entry, ...stashEntries])) return;
+    clearDraft();
+    setStashOpen(false);
+  };
+
+  const handleRestoreStash = (entry: PromptStashEntry) => {
+    const rest = stashEntries.filter(item => item.id !== entry.id);
+    const next = draft ? [createPromptStashEntry(draft, session), ...rest] : rest;
+    if (!persistStash(next)) return;
+    handleDraftChange(entry.prompt);
+    setStashOpen(false);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(entry.prompt.length, entry.prompt.length);
+    });
+  };
+
+  const handleDeleteStash = (entry: PromptStashEntry) => {
+    persistStash(stashEntries.filter(item => item.id !== entry.id));
+  };
+
+  const queuedMessages = detail?.session.id === session?.id ? detail?.queuedMessages ?? [] : [];
+  const blockedQueueItem = queuedMessages.find(item => item.id === unauthorizedAlert?.queueItemId);
+  const updateComposerDraft = (sessionId: string, value: string) => {
+    setSessionDraft(sessionId, value);
+    if (composerSessionId.current !== sessionId) return;
+    setDraft(value);
+    setCursorPos(value.length);
+    setCommandMenuDismissed(false);
+  };
+
+  const handleMoveQueued = async (item: QueuedSessionMessage, direction: "up" | "down") => {
+    if (!session) return;
+    setBusyQueueItemId(item.id);
+    try {
+      await api.updateQueuedMessage(session.id, item.id, { direction });
+      reloadDetails(session.id);
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyQueueItemId(null);
+    }
+  };
+
+  const handleEditQueued = async (item: QueuedSessionMessage) => {
+    if (!session) return;
+    setBusyQueueItemId(item.id);
+    try {
+      await api.deleteQueuedMessage(item.sessionId, item.id);
+      const latest = drafts.get(item.sessionId) ?? "";
+      const nextText = latest ? `${item.content}\n\n${latest}` : item.content;
+      updateComposerDraft(item.sessionId, nextText);
+      if (composerSessionId.current === item.sessionId) {
+        setUnauthorizedAlert(current => current?.queueItemId === item.id ? null : current);
+        requestAnimationFrame(() => {
+          if (composerSessionId.current !== item.sessionId || drafts.get(item.sessionId) !== nextText) return;
+          textareaRef.current?.focus();
+          textareaRef.current?.setSelectionRange(nextText.length, nextText.length);
+        });
+      }
+      reloadDetails(item.sessionId);
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyQueueItemId(null);
+    }
+  };
+
+  const handleDeleteQueued = async (item: QueuedSessionMessage) => {
+    if (!session) return;
+    setBusyQueueItemId(item.id);
+    try {
+      await api.deleteQueuedMessage(session.id, item.id);
+      reloadDetails(session.id);
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyQueueItemId(null);
+    }
+  };
+
+  const handlePromoteQueued = async (item: QueuedSessionMessage) => {
+    if (!session) return;
+    setBusyQueueItemId(item.id);
+    stickToBottomRef.current = true;
+    try {
+      const res = await api.promoteQueuedMessage(session.id, item.id);
+      if ("conflict" in res) {
+        const rep = res.details.report as McpVerificationReport | undefined;
+        if (rep && composerSessionId.current === item.sessionId) {
+          setUnauthorizedAlert({ report: rep, queueItemId: item.id });
+        }
+        return;
+      }
+      if (composerSessionId.current === item.sessionId) setUnauthorizedAlert(null);
+      reloadDetails(item.sessionId);
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyQueueItemId(null);
+    }
   };
 
   const handleSwitchConfig = async (
@@ -510,8 +660,6 @@ export function ConversationPane() {
       return;
     }
 
-    if (isBusy) return;
-
     // Expand skill slash invocation into an explicit skill-guided prompt so both Claude Code & Codex respect it
     const payloadText =
       parsed?.kind === "skill"
@@ -519,20 +667,34 @@ export function ConversationPane() {
         : text;
 
     const targetSessionId = session.id;
+    const revision = draftRevisions.get(targetSessionId) ?? 0;
+    const clearSubmittedDraft = () => {
+      if (overrideText === undefined && (draftRevisions.get(targetSessionId) ?? 0) === revision) {
+        updateComposerDraft(targetSessionId, "");
+      }
+    };
     setSending(true);
     stickToBottomRef.current = true;
     try {
+      if (isBusy) {
+        await api.queueMessage(targetSessionId, { content: payloadText });
+        clearSubmittedDraft();
+        reloadDetails(targetSessionId);
+        return;
+      }
       const res = await api.sendMessage(targetSessionId, {
         content: payloadText,
         ...(allowUnauthorizedProjectMcp ? { allowUnauthorizedProjectMcp: true } : {}),
       });
       if ("conflict" in res) {
         const rep = res.details.report as McpVerificationReport | undefined;
-        if (rep) setUnauthorizedAlert(rep);
+        if (rep && composerSessionId.current === targetSessionId) {
+          setUnauthorizedAlert({ report: rep, ...(overrideText === undefined ? { draftRevision: revision } : {}) });
+        }
         return;
       }
-      setUnauthorizedAlert(null);
-      if (overrideText === undefined) clearDraft();
+      if (composerSessionId.current === targetSessionId) setUnauthorizedAlert(null);
+      clearSubmittedDraft();
       reloadDetails(targetSessionId);
     } catch (err) {
       report(err);
@@ -802,7 +964,47 @@ export function ConversationPane() {
           }}
           className="h-full overflow-y-auto px-4 py-6 pr-10"
         >
-          <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+          <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width,780px)] flex-col gap-5">
+            {(() => {
+              const activeAgent = data.environment.agents.find(a => a.agentType === session.agentType);
+              const bannerKey = activeAgent
+                ? `${activeAgent.agentType}:${activeAgent.installed}:${activeAgent.error ?? ""}`
+                : null;
+              if (!activeAgent || (activeAgent.installed && !activeAgent.error) || dismissedAgentBannerKey === bannerKey) {
+                return null;
+              }
+              return (
+                <div className="flex items-start justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-2.5 text-[12px] text-amber-200/95">
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <div className="min-w-0">
+                      <p className="font-medium">
+                        {!activeAgent.installed
+                          ? `未检测到 ${agentName(activeAgent.agentType)} CLI`
+                          : `${agentName(activeAgent.agentType)} CLI 探测异常`}
+                      </p>
+                      <p className="mt-0.5 text-[11.5px] text-amber-200/75">
+                        {activeAgent.error || "请在「设置 → 运行环境」一键安装、更新或重新探测本地路径。"}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button variant="outline" size="xs" onClick={() => settings("environment")}>
+                      前往修复
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedAgentBannerKey(bannerKey)}
+                      className="rounded p-1 text-amber-200/70 hover:bg-amber-500/15 hover:text-amber-100"
+                      title="本次会话隐藏提示"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
             {session.interruptedOnRestart && (
               <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2.5 text-[12px] text-amber-200/90">
                 <History className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -903,14 +1105,28 @@ export function ConversationPane() {
                       )}
                     </div>
 
-                    {msg.toolCalls.length > 0 && (
-                      <ToolWorkLog toolCalls={msg.toolCalls} streaming={msg.status === "streaming"} />
+                    {(msg.toolCalls.length > 0 || msg.thinking || msg.status === "streaming") && (
+                      <ToolWorkLog
+                        toolCalls={msg.toolCalls}
+                        thinking={msg.thinking}
+                        activity={msg.status === "streaming" ? detail?.activity : null}
+                        startedAt={msg.createdAt}
+                        completedAt={msg.status !== "streaming" ? msg.updatedAt : undefined}
+                        streaming={msg.status === "streaming"}
+                      />
                     )}
 
                     {msg.content && <MarkdownContent content={msg.content} />}
                   </div>
                 );
               })
+            )}
+
+            {!messages.some(m => m.status === "streaming") && (sending || Boolean(detail?.activity)) && (
+              <LiveWorkingBar
+                activity={detail?.activity}
+                fallbackLabel={`正在启动 ${agentName(session.agentType)} 并发送指令…`}
+              />
             )}
 
             {pendingApprovals.map(a => (
@@ -942,7 +1158,7 @@ export function ConversationPane() {
 
       {/* T3-style docked composer area */}
       <div className="shrink-0 px-4 pb-4 pt-2" ref={menuHostRef}>
-        <div className="mx-auto max-w-[780px]">
+        <div className="mx-auto w-full max-w-[var(--chat-content-max-width,780px)]">
           {/* Attached unauthorized MCP warning strip */}
           {activeReport && activeReport.unauthorizedServers.length > 0 && (
             <div className="mb-2 rounded-xl border border-rose-500/35 bg-rose-500/[0.08] px-3.5 py-2.5 text-[12px] text-rose-200">
@@ -951,14 +1167,16 @@ export function ConversationPane() {
                   <ShieldAlert className="h-4 w-4 shrink-0" />
                   <span>检测到未授权的自动发现 MCP，已暂停发送</span>
                 </div>
-                <Button
-                  variant="destructive-outline"
-                  size="xs"
-                  onClick={() => void handleSend(true)}
-                  disabled={!draft.trim() || sending}
-                >
-                  仅本次忽略并发送
-                </Button>
+                {blockedQueueItem ? (
+                  <Button variant="destructive-outline" size="xs" onClick={() => void handleEditQueued(blockedQueueItem)}>
+                    将该消息移到输入框
+                  </Button>
+                ) : unauthorizedAlert?.draftRevision !== undefined &&
+                  unauthorizedAlert.draftRevision === (draftRevisions.get(session?.id ?? "") ?? 0) && (
+                  <Button variant="destructive-outline" size="xs" onClick={() => void handleSend(true)} disabled={!draft.trim() || sending || isBusy}>
+                    仅本次忽略并发送
+                  </Button>
+                )}
               </div>
               <ul className="mt-1.5 space-y-0.5 font-mono-code text-[11px] text-rose-200/80">
                 {activeReport.unauthorizedServers.map((u, idx) => (
@@ -968,6 +1186,27 @@ export function ConversationPane() {
                 ))}
               </ul>
             </div>
+          )}
+
+          {/* Follow-up queued messages bar (ported from T3 Code QueuedRunsControl) */}
+          <QueuedMessagesBar
+            items={queuedMessages}
+            isBusy={isBusy}
+            busyItemId={busyQueueItemId}
+            onMove={(item, dir) => void handleMoveQueued(item, dir)}
+            onEdit={item => void handleEditQueued(item)}
+            onPromote={item => void handlePromoteQueued(item)}
+            onDelete={item => void handleDeleteQueued(item)}
+          />
+
+          {/* Prompt Stash drawer (ported from T3 Code ComposerStashMenu) */}
+          {stashOpen && (
+            <ComposerStashMenu
+              entries={stashEntries}
+              onRestore={handleRestoreStash}
+              onDelete={handleDeleteStash}
+              onClose={() => setStashOpen(false)}
+            />
           )}
 
           {/* Main Composer Card with floating Slash/Skill/@File Command Menu */}
@@ -1015,6 +1254,12 @@ export function ConversationPane() {
                     return;
                   }
                 }
+                if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "s" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  if (draft.trim()) handleStashCurrentDraft();
+                  else setStashOpen(v => !v);
+                  return;
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSend(false);
@@ -1022,9 +1267,9 @@ export function ConversationPane() {
               }}
               placeholder={
                 isBusy
-                  ? "主会话运行中… 可直接输入 /btw <问题> 并发提问，或输入 / 查看指令"
+                  ? "主会话运行中… 直接按 Enter 加入待发队列（自动续跑），或输入 /btw <问题> 并发提问"
                   : activeModel
-                    ? `向 ${agentName(session.agentType)} 发送指令…（输入 / 查看指令与 Skill，@ 引用文件，/btw 并发提问）`
+                    ? `向 ${agentName(session.agentType)} 发送指令…（/ 指令与 Skill，@ 文件，Alt+S 暂存草稿，Ctrl+K 命令面板）`
                     : "请先选择或配置模型连接…"
               }
               className="max-h-[180px] min-h-[44px] w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none"
@@ -1303,9 +1548,38 @@ export function ConversationPane() {
                   <span>/</span>
                   <span className="hidden sm:inline font-sans">指令{skills.length > 0 ? ` · ${skills.length} Skill` : ""}</span>
                 </button>
+
+                {/* Prompt Stash actions (Alt+S) */}
+                {draft.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleStashCurrentDraft}
+                    title="暂存当前草稿 (Alt+S)"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-transparent px-2 text-[11.5px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer"
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">暂存</span>
+                  </button>
+                )}
+                {stashEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStashOpen(v => !v)}
+                    title="查看或恢复已暂存草稿 (Alt+S)"
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] transition-colors cursor-pointer",
+                      stashOpen
+                        ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--foreground)]"
+                        : "border-transparent text-[var(--muted-foreground)] hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)]",
+                    )}
+                  >
+                    <Bookmark className="h-3.5 w-3.5" />
+                    <span>{stashEntries.length}</span>
+                  </button>
+                )}
               </div>
 
-              {/* Send / Concurrent-BTW / Stop action */}
+              {/* Send / Queue / Concurrent-BTW / Stop action */}
               <div className="flex items-center gap-1.5">
                 {isBusy && canSubmitWhileBusy && (
                   <Button
@@ -1318,6 +1592,19 @@ export function ConversationPane() {
                   >
                     <Split className="h-3 w-3" />
                     <span>并发发送</span>
+                  </Button>
+                )}
+                {isBusy && !canSubmitWhileBusy && draft.trim() && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    className="h-7 rounded-full px-2.5"
+                    disabled={sending}
+                    onClick={() => void handleSend(false)}
+                    title="加入待发队列，当前轮结束后自动发送 (Enter)"
+                  >
+                    <Clock3 className="h-3 w-3" />
+                    <span>排队发送</span>
                   </Button>
                 )}
                 {isBusy ? (

@@ -13,7 +13,10 @@ import type {
 } from "@hoa/contracts";
 import type { ContextMenuEntry } from "./components/ui/ContextMenu";
 
-export type SettingsTab = "models" | "mcp" | "environment";
+import type { AppearanceSettings } from "./config/appearance";
+import type { NotificationMode } from "./lib/notifications";
+
+export type SettingsTab = "models" | "mcp" | "appearance" | "environment";
 export type RightTab = "files" | "terminal" | "mcp" | "sidechat" | "runtime";
 export type Selection = { workspaceId: string; sessionId?: string };
 
@@ -59,6 +62,8 @@ export function applyEvent(data: BootstrapSnapshot, event: ServerEvent): Bootstr
       };
     case "session.updated":
       return { ...data, sessions: upsert(data.sessions, event.session) };
+    case "session.active_turn_count":
+      return { ...data, activeTurnCount: event.count };
     case "session.token_usage":
       return {
         ...data,
@@ -88,6 +93,15 @@ export function applyEvent(data: BootstrapSnapshot, event: ServerEvent): Bootstr
         mcpServices: upsertMcpService(data.mcpServices, { ...existing, recentLogs: nextLogs }),
       };
     }
+    case "agent.maintenance.updated": {
+      const agents = data.environment.agents.some(a => a.agentType === event.agent.agentType)
+        ? data.environment.agents.map(a => (a.agentType === event.agent.agentType ? event.agent : a))
+        : [...data.environment.agents, event.agent];
+      return {
+        ...data,
+        environment: { ...data.environment, agents },
+      };
+    }
     default:
       return data;
   }
@@ -112,6 +126,17 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
           m.id === event.messageId && m.status === "streaming" ? { ...m, content: m.content + event.delta } : m,
         ),
       };
+    case "session.message.thinking_delta":
+      return {
+        ...d,
+        messages: d.messages.map(m =>
+          m.id === event.messageId && m.status === "streaming"
+            ? { ...m, thinking: (m.thinking ?? "").slice(0, event.offset) + event.delta }
+            : m,
+        ),
+      };
+    case "session.activity":
+      return { ...d, activity: event.activity };
     case "session.tool_call.updated":
       return {
         ...d,
@@ -121,6 +146,8 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
       };
     case "session.mcp.report":
       return { ...d, mcpReport: event.report };
+    case "session.queue.updated":
+      return { ...d, queuedMessages: event.queuedMessages };
     default:
       return d;
   }
@@ -139,12 +166,15 @@ export function reconcileDetail(snapshot: SessionDetailResponse, events: ServerE
   return {
     ...detail,
     messages: detail.messages.map(message => {
+      if (message.status !== "streaming") return message;
+      let next = message;
       const delta = deltas.get(message.id);
-      if (message.status !== "streaming" || !delta) return message;
-      // The HTTP snapshot can include a prefix of the buffered stream.
-      let overlap = Math.min(message.content.length, delta.length);
-      while (overlap && !message.content.endsWith(delta.slice(0, overlap))) overlap--;
-      return { ...message, content: message.content + delta.slice(overlap) };
+      if (delta) {
+        let overlap = Math.min(next.content.length, delta.length);
+        while (overlap && !next.content.endsWith(delta.slice(0, overlap))) overlap--;
+        next = { ...next, content: next.content + delta.slice(overlap) };
+      }
+      return next;
     }),
   };
 }
@@ -153,7 +183,15 @@ export interface Workbench {
   data: BootstrapSnapshot;
   online: boolean;
   theme: "dark" | "light";
+  appearance: AppearanceSettings;
+  updateAppearance: (patch: Partial<AppearanceSettings>) => void;
+  notificationMode: NotificationMode;
+  updateNotificationMode: (mode: NotificationMode) => void;
+  persistDrafts: boolean;
+  updateDraftPersistence: (enabled: boolean) => void;
   drafts: Map<string, string>;
+  draftRevisions: ReadonlyMap<string, number>;
+  setSessionDraft: (sessionId: string, value: string) => void;
   workspace?: Workspace;
   session?: Session;
   detail?: SessionDetailResponse;

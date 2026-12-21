@@ -226,15 +226,31 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
           const id = string(frame.session_id);
           if (id) this.reportSession(id);
         } else if (frame.subtype === "status") {
-          this.emit({ type: "status", status: this.redact(string(frame.status) ?? "idle") });
+          const status = string(frame.status) ?? "idle";
+          const detail = string(frame.message) ?? string(frame.detail);
+          this.emit({ type: "status", status: this.redact(status), ...(detail ? { detail: this.redact(detail) } : {}) });
+        } else if (frame.subtype === "compact_boundary") {
+          this.emit({ type: "status", status: "compacting", detail: "Compacting conversation context" });
+        } else if (frame.subtype === "task_progress" || frame.subtype === "tool_progress") {
+          const detail = string(frame.description) ?? string(frame.summary) ?? string(frame.tool_name);
+          this.emit({ type: "status", status: "running_tool", ...(detail ? { detail: this.redact(detail) } : {}) });
         }
         break;
       case "stream_event":
         if (!frame.parent_tool_use_id) this.#stream(object(frame.event));
         break;
-      case "assistant":
-        if (!frame.parent_tool_use_id) this.#assistant(frame);
+      case "assistant": {
+        const parentId = string(frame.parent_tool_use_id);
+        if (!parentId) {
+          this.#assistant(frame);
+        } else {
+          for (const value of array(object(frame.message).content)) {
+            const block = object(value);
+            if (block.type === "tool_use") this.#toolUse(block, parentId);
+          }
+        }
         break;
+      }
       case "user":
         for (const value of array(object(frame.message).content)) {
           const block = object(value);
@@ -259,10 +275,18 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       const content = object(event.content_block);
       const type = string(content.type);
       if (!type) return;
-      const block = { type, id: string(content.id), text: string(content.text) ?? "", inputJson: "" };
+      const block = {
+        type,
+        id: string(content.id),
+        text: string(content.text) ?? string(content.thinking) ?? "",
+        inputJson: "",
+      };
       this.#blocks.set(index, block);
       if (type === "text" && block.text) {
         this.emit({ type: "text_delta", delta: this.redact(block.text), itemId: this.#messageId, streamed: true });
+      } else if (type === "thinking") {
+        if (block.text) this.emit({ type: "thinking_delta", delta: this.redact(block.text), itemId: this.#messageId });
+        this.emit({ type: "status", status: "thinking" });
       }
       if (type === "tool_use") this.#toolUse(content);
       return;
@@ -272,10 +296,14 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     if (event.type === "content_block_delta") {
       const delta = object(event.delta);
       const text = string(delta.text);
+      const thinking = string(delta.thinking);
       const json = string(delta.partial_json);
       if (delta.type === "text_delta" && text) {
         block.text += text;
         this.emit({ type: "text_delta", delta: this.redact(text), itemId: this.#messageId, streamed: true });
+      } else if (delta.type === "thinking_delta" && thinking) {
+        block.text += thinking;
+        this.emit({ type: "thinking_delta", delta: this.redact(thinking), itemId: this.#messageId });
       } else if (delta.type === "input_json_delta" && json) {
         block.inputJson += json;
       }
@@ -309,6 +337,18 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
         const suffix = text.slice(streamed?.text.length ?? 0);
         if (streamed) streamed.text = text;
         if (suffix) this.emit({ type: "text_delta", delta: this.redact(suffix), itemId: id, streamed: false });
+      } else if (block.type === "thinking") {
+        const text = string(block.thinking) ?? "";
+        const candidates = [...this.#blocks.values()].filter(candidate =>
+          candidate.type === "thinking" && !matched.has(candidate) && text.startsWith(candidate.text));
+        const streamed = candidates.find(candidate => !candidate.reconciled) ?? candidates[0];
+        if (streamed) {
+          matched.add(streamed);
+          streamed.reconciled = true;
+        }
+        const suffix = text.slice(streamed?.text.length ?? 0);
+        if (streamed) streamed.text = text;
+        if (suffix) this.emit({ type: "thinking_delta", delta: this.redact(suffix), itemId: id });
       } else if (block.type === "tool_use") {
         this.#toolUse(block);
       }
@@ -316,14 +356,23 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     if (frame.error) this.emitError(message(frame.error, "Claude Code reported an assistant error"));
   }
 
-  #toolUse(block: WireObject): void {
+  #toolUse(block: WireObject, parentToolCallId?: string): void {
     const id = string(block.id);
     const name = string(block.name);
     if (!id || !name) return;
     const previous = this.#tools.get(id);
     const input = block.input ?? previous?.input ?? {};
     if (previous && JSON.stringify(previous.input) === JSON.stringify(input)) return;
-    this.#emitTool({ id, name, input, status: previous?.status ?? "running" });
+    this.#emitTool({
+      id,
+      name,
+      input,
+      status: previous?.status ?? "running",
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      ...(parentToolCallId ?? previous?.parentToolCallId
+        ? { parentToolCallId: parentToolCallId ?? previous?.parentToolCallId }
+        : {}),
+    });
   }
 
   #toolResult(block: WireObject): void {
@@ -331,10 +380,14 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     if (!id) return;
     const tool = this.#tools.get(id);
     const isError = block.is_error === true;
+    const nowIso = new Date().toISOString();
     this.#emitTool({
       id, name: tool?.name ?? "tool", input: tool?.input,
       status: tool?.status === "denied" || tool?.status === "interrupted" ? tool.status : isError ? "error" : "completed",
       output: toolOutput(block.content), isError,
+      startedAt: tool?.startedAt ?? nowIso,
+      completedAt: nowIso,
+      ...(tool?.parentToolCallId ? { parentToolCallId: tool.parentToolCallId } : {}),
     });
   }
 

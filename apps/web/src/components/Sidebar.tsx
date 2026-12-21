@@ -13,6 +13,7 @@ import {
   MessageSquare,
   MonitorCog,
   Network,
+  Palette,
   Pencil,
   Plus,
   Power,
@@ -653,6 +654,16 @@ export function Sidebar() {
             <span>MCP 资源库</span>
           </span>
           <span className="font-mono-code text-[11px] opacity-75">{data.mcpServers.length}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => settings("appearance")}
+          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--sidebar-muted)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--sidebar-foreground)] cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <Palette className="h-3.5 w-3.5" />
+            <span>外观与主题</span>
+          </span>
         </button>
         <button
           type="button"

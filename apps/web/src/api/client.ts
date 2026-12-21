@@ -90,6 +90,12 @@ export class HoaApiClient {
 
   health = () => this.request<C.EnvironmentHealth>(API_ROUTES.health);
   bootstrap = () => this.request<C.BootstrapSnapshot>(API_ROUTES.bootstrap);
+  checkAgentUpdates = (input: C.CheckAgentUpdatesInput = {}) =>
+    this.request<C.EnvironmentHealth>(API_ROUTES.environment + "/agents/check-updates", "POST", input);
+  updateAgent = (agentType: C.AgentType) =>
+    this.request<C.AgentCliInfo>(API_ROUTES.environment + "/agents/" + id(agentType) + "/update", "POST");
+  installAgent = (agentType: C.AgentType) =>
+    this.request<C.AgentCliInfo>(API_ROUTES.environment + "/agents/" + id(agentType) + "/install", "POST");
   browseFs = (path = "", hidden = false) =>
     this.request<C.FsBrowseResponse>(`${API_ROUTES.fsBrowse}?path=${id(path)}&hidden=${hidden ? "1" : "0"}`);
   mkdirFs = (input: C.FsMkdirInput) => this.request<C.FsMkdirResponse>(API_ROUTES.fsMkdir, "POST", input);
@@ -126,6 +132,18 @@ export class HoaApiClient {
   sendMessage = (key: string, input: C.SendMessageInput) =>
     this.action<C.SessionMessage, "UNAUTHORIZED_MCP_DETECTED">(session(key) + "/messages", input, "UNAUTHORIZED_MCP_DETECTED");
   cancel = (key: string) => this.request<void>(session(key) + "/cancel", "POST");
+  queueMessage = (key: string, input: C.QueueMessageInput) =>
+    this.request<C.QueuedSessionMessage>(session(key) + "/queue", "POST", input);
+  updateQueuedMessage = (key: string, itemId: string, input: C.UpdateQueuedMessageInput) =>
+    this.request<C.QueuedSessionMessage[]>(session(key) + "/queue/" + id(itemId), "PATCH", input);
+  deleteQueuedMessage = (key: string, itemId: string) =>
+    this.request<C.QueuedSessionMessage[]>(session(key) + "/queue/" + id(itemId), "DELETE");
+  promoteQueuedMessage = (key: string, itemId: string) =>
+    this.action<C.SessionMessage, "UNAUTHORIZED_MCP_DETECTED">(
+      session(key) + "/queue/" + id(itemId) + "/promote",
+      {},
+      "UNAUTHORIZED_MCP_DETECTED",
+    );
 
   models = () => this.request<C.ModelConnection[]>(API_ROUTES.models);
   createModel = (input: C.CreateModelConnectionInput) => this.request<C.ModelConnection>(API_ROUTES.models, "POST", input);
@@ -186,6 +204,10 @@ export class HoaApiClient {
     this.listeners.set(key, write);
     write(this.transcripts.get(key) ?? "");
     return () => { this.listeners.delete(key); };
+  }
+
+  getTerminalTranscript(key: string): string {
+    return this.transcripts.get(key) ?? "";
   }
 
   send(event: C.ClientEvent) {

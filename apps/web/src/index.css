@@ -37,6 +37,12 @@
   --shadow-dialog: 0 24px 64px -20px rgb(0 0 0 / 28%);
   --topbar-height: 42px;
   --radius: 0.625rem;
+  --glass-opacity: 92%;
+  --chat-content-max-width: 780px;
+  --font-size-ui: 13px;
+  --font-size-code: 12px;
+  --font-sans-active: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono-active: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 
 .dark {
@@ -78,10 +84,8 @@
     overflow: hidden;
     background: var(--canvas);
     color: var(--foreground);
-    font-family:
-      -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
-      system-ui, sans-serif;
-    font-size: 13px;
+    font-family: var(--font-sans-active);
+    font-size: var(--font-size-ui);
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -98,8 +102,7 @@
 }
 
 .font-mono-code {
-  font-family:
-    ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono-active);
 }
 
 /* Native Electron frameless window titlebar drag region */
@@ -114,7 +117,7 @@
 
 /* T3 Code glass surface utilities */
 .dialog-glass {
-  background: color-mix(in srgb, var(--surface-overlay) 92%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay) var(--glass-opacity, 92%), transparent);
   -webkit-backdrop-filter: blur(18px) saturate(1.1);
   backdrop-filter: blur(18px) saturate(1.1);
   border: 1px solid var(--border-strong);
@@ -122,11 +125,17 @@
 }
 
 .dropdown-glass {
-  background: color-mix(in srgb, var(--surface-overlay) 96%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay) var(--glass-opacity, 96%), transparent);
   -webkit-backdrop-filter: blur(16px);
   backdrop-filter: blur(16px);
   border: 1px solid var(--border-strong);
   box-shadow: 0 16px 40px -12px rgb(0 0 0 / 70%), inset 0 1px rgb(255 255 255 / 5%);
+}
+
+.hoa-slider {
+  accent-color: var(--accent);
+  height: 4px;
+  cursor: pointer;
 }
 
 .composer-card {
@@ -157,6 +166,112 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+/*
+ * Live activity shimmer & tool-shine animations ported from T3 Code (MIT License).
+ */
+@keyframes live-tool-shine {
+  from {
+    background-position:
+      -4.5rem 0,
+      0 0;
+  }
+  to {
+    background-position:
+      calc(100% + 4.5rem) 0,
+      0 0;
+  }
+}
+
+.live-tool-shine {
+  color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .live-tool-shine {
+    color: transparent;
+    background-image:
+      linear-gradient(to right, transparent, var(--foreground), transparent),
+      linear-gradient(var(--muted-foreground), var(--muted-foreground));
+    background-size:
+      4.5rem 100%,
+      100% 100%;
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    animation: live-tool-shine 2.2s linear infinite;
+  }
+}
+
+@keyframes live-activity-focus {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes live-activity-focus-counter {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+.live-activity-focus {
+  --live-activity-focus-width: 4.5rem;
+  right: auto;
+  left: calc(-1 * var(--live-activity-focus-width));
+  width: calc(100% + var(--live-activity-focus-width) + var(--live-activity-focus-width));
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    rgb(0 0 0 / 12%) 0.675rem,
+    rgb(0 0 0 / 55%) 1.575rem,
+    black 2.25rem,
+    rgb(0 0 0 / 55%) 2.925rem,
+    rgb(0 0 0 / 12%) 3.825rem,
+    transparent var(--live-activity-focus-width),
+    transparent 100%
+  );
+  -webkit-mask-repeat: no-repeat;
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    rgb(0 0 0 / 12%) 0.675rem,
+    rgb(0 0 0 / 55%) 1.575rem,
+    black 2.25rem,
+    rgb(0 0 0 / 55%) 2.925rem,
+    rgb(0 0 0 / 12%) 3.825rem,
+    transparent var(--live-activity-focus-width),
+    transparent 100%
+  );
+  mask-repeat: no-repeat;
+  animation: live-activity-focus 2.2s linear infinite;
+}
+
+.live-activity-focus-counter {
+  width: 100%;
+  animation: live-activity-focus-counter 2.2s linear infinite;
+}
+
+.live-activity-focus-aligned {
+  width: calc(100% - var(--live-activity-focus-width) - var(--live-activity-focus-width));
+  margin-inline-start: var(--live-activity-focus-width);
+}
+
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .live-activity-focus {
+    animation: none;
+    opacity: 0;
+  }
+  .live-activity-focus-counter {
+    animation: none;
+  }
 }
 
 /* Markdown typography for assistant messages */
@@ -204,7 +319,7 @@
 .hoa-markdown li { margin: 0.2rem 0; }
 
 .hoa-markdown code {
-  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  font-family: var(--font-mono-active);
   font-size: 0.85em;
   background: color-mix(in srgb, var(--foreground) 8%, transparent);
   padding: 0.12rem 0.35rem;
@@ -218,7 +333,7 @@
   background: var(--code-bg);
   border: 1px solid var(--border);
   overflow-x: auto;
-  font-size: 12px;
+  font-size: var(--font-size-code, 12px);
   line-height: 1.55;
 }
 

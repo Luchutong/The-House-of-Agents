@@ -113,6 +113,7 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
   readonly #approvals = new Map<NativeRequestId, { method: ApprovalMethod; params: WireObject }>();
   readonly #mcp = new Map<string, DiscoveredMcpServer>();
   readonly #streamedText = new Map<string, string>();
+  readonly #toolStarts = new Map<string, string>();
 
   async start(config: AgentLaunchConfig): Promise<void> {
     await this.startAgent(config, "codexHome", async () => {
@@ -269,6 +270,7 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
     this.#turn = undefined;
     this.#mcp.clear();
     this.#streamedText.clear();
+    this.#toolStarts.clear();
     this.#expireApprovals();
   }
 
@@ -301,6 +303,19 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
         }
         break;
       }
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta": {
+        const itemId = string(params.itemId);
+        const delta = string(params.delta);
+        if (delta) this.emit({ type: "thinking_delta", itemId, delta: this.redact(delta) });
+        break;
+      }
+      case "item/reasoning/summaryPartAdded":
+        this.emit({ type: "thinking_delta", itemId: string(params.itemId), delta: "\n" });
+        break;
+      case "thread/compacted":
+        this.emit({ type: "status", status: "thinking" });
+        break;
       case "item/commandExecution/outputDelta": {
         const toolCallId = string(params.itemId);
         const delta = string(params.delta);
@@ -341,6 +356,7 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
         if (this.#turn?.id && turn.id !== this.#turn.id) break;
         this.#turn = undefined;
         this.#streamedText.clear();
+        this.#toolStarts.clear();
         this.#expireApprovals();
         const status = turn.status === "interrupted" ? "interrupted" : turn.status === "completed" ? "completed" : "error";
         const error = turn.error ? this.redact(message(turn.error, "Codex turn failed")) : undefined;
@@ -383,6 +399,18 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
       this.#streamedText.delete(id);
       return;
     }
+    if (item.type === "reasoning") {
+      if (!completed) this.emit({ type: "status", status: "thinking" });
+      return;
+    }
+    if (item.type === "contextCompaction") {
+      this.emit({
+        type: "status",
+        status: completed ? "thinking" : "compacting",
+        ...(completed ? {} : { detail: "Compacting conversation context" }),
+      });
+      return;
+    }
     let name: string;
     let input: unknown;
     let output: string | undefined;
@@ -416,10 +444,14 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
       (typeof item.exitCode === "number" && item.exitCode !== 0) || Boolean(item.error);
     const status: ToolCallRecord["status"] = item.status === "declined" ? "denied" :
       item.status === "interrupted" ? "interrupted" : isError ? "error" : completed ? "completed" : "running";
+    const nowIso = new Date().toISOString();
+    const startedAt = this.#toolStarts.get(id) ?? nowIso;
+    if (!completed) this.#toolStarts.set(id, startedAt);
+    else this.#toolStarts.delete(id);
     this.emit({
       type: "tool_call", toolCall: { id, name: this.redact(name), input: this.redactData(input),
-        status, ...(output === undefined ? {} : { output: this.redact(output) }),
-        ...(completed ? { isError } : {}) },
+        status, startedAt, ...(completed ? { completedAt: nowIso, isError } : {}),
+        ...(output === undefined ? {} : { output: this.redact(output) }) },
     });
   }
 }

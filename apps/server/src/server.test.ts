@@ -6,10 +6,13 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Duplex, Readable } from "node:stream";
+import { setImmediate as nextImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentMaintenanceManager, detectAgentInstallCapabilities, isVersionNewer, parseSemver } from "./agentMaintenance.js";
 import { SqliteStore } from "./db.js";
+import * as envInspector from "./envInspector.js";
 import { listWorkspaceFiles, readWorkspaceFileContent, searchWorkspaceFiles } from "./fileBrowser.js";
 import { createHttpServer, createRequestHandler } from "./httpServer.js";
 import { detectLocalMcpProject, McpServiceManager } from "./mcpServiceManager.js";
@@ -24,6 +27,9 @@ afterEach(async () => {
   try {
     for (const manager of managers.splice(0)) await manager.shutdown();
   } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     rmSync(dir, { force: true, recursive: true });
   }
 });
@@ -145,6 +151,216 @@ function requestApproval(agent: MockAgent, nativeRequestId: NativeRequestId) {
     summary: "Confirm command", details: {}, availableDecisions: ["allow", "deny", "cancel"],
   });
 }
+
+function useTestCliHome(): string {
+  const home = join(dir, "home");
+  mkdirSync(home, { recursive: true });
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("PATH", join(home, "bin"));
+  return home;
+}
+
+function writeExecutable(path: string, commands: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `#!/bin/sh\n${commands}\n`, { mode: 0o755 });
+}
+
+describe("Agent CLI installation and versions", () => {
+  it.each([
+    { agentType: "claude-code", binary: "claude", pkg: "@anthropic-ai/claude-code", native: ".local/share/claude/versions/2.0.0",
+      brew: "brew upgrade --cask claude-code", install: "curl -fsSL https://claude.ai/install.sh | bash" },
+    { agentType: "codex", binary: "codex", pkg: "@openai/codex", native: ".codex/codex", brew: "brew upgrade codex",
+      install: "npm install -g @openai/codex@latest" },
+  ] as const)("detects supported install methods for $agentType", ({ agentType, binary, pkg, native, brew, install }) => {
+    const binaryPath = `/home/user/.local/bin/${binary}`;
+    const cases = [
+      [`/home/user/${native}`, "native", `${binary} update`],
+      [`/usr/lib/node_modules/${pkg}/bin/${binary}`, "npm-global", `npm install -g ${pkg}@latest`],
+      [`/home/user/.local/share/pnpm/global/5/.pnpm/${pkg}/bin/${binary}`, "pnpm-global", `pnpm add -g ${pkg}@latest`],
+      [`/home/user/.bun/install/global/node_modules/${pkg}/bin/${binary}`, "bun-global", `bun add -g ${pkg}@latest`],
+      [`/home/user/.config/yarn/global/node_modules/${pkg}/bin/${binary}`, "yarn-global", `yarn global add ${pkg}@latest`],
+      [`/opt/homebrew/Cellar/${binary}/2.0.0/bin/${binary}`, "homebrew", brew],
+      [`/home/user/custom/bin/${binary}`, "unknown", null],
+    ];
+    for (const [realPath, installMethod, updateCommand] of cases) {
+      expect(detectAgentInstallCapabilities(agentType, binaryPath, realPath)).toEqual({
+        installMethod, updateCommand, canUpdate: updateCommand !== null, installCommand: null,
+      });
+    }
+    expect(detectAgentInstallCapabilities(agentType, null, null)).toEqual({
+      installMethod: "not-installed", canUpdate: false, updateCommand: null, installCommand: install,
+    });
+  });
+
+  it("distinguishes standalone paths from nested package installs and compares version cores", () => {
+    expect(detectAgentInstallCapabilities("claude-code", "/bin/claude", "C:\\Users\\user\\.local\\bin\\claude.exe").installMethod)
+      .toBe("native");
+    expect(detectAgentInstallCapabilities("claude-code", "/bin/claude", "/a/claude/versions/node_modules/@anthropic-ai/claude-code/cli.js")
+      .installMethod).toBe("npm-global");
+    expect(detectAgentInstallCapabilities("codex", "/bin/codex", "/a/.codex/node_modules/@openai/codex/bin/codex.js").installMethod)
+      .toBe("npm-global");
+    expect(parseSemver("Claude Code v2.0.3 (Claude Code)")).toEqual([2, 0, 3]);
+    expect(parseSemver("codex-cli 0.102.1-beta.1+build")).toEqual([0, 102, 1]);
+    expect(parseSemver("9007199254740992.2.3")).toBeNull();
+    expect(isVersionNewer("2.9.9 (Claude Code)", "2.10.0")).toBe(true);
+    expect(isVersionNewer("codex-cli 0.102.1-rc.1", "0.102.1")).toBe(false);
+    expect(isVersionNewer("0.102.1", "0.101.9")).toBe(false);
+    expect(isVersionNewer("not a version", "2.0.0")).toBe(false);
+    expect(isVersionNewer("2.0.0", null)).toBe(false);
+  });
+});
+
+describe("AgentMaintenanceManager", () => {
+  it("probes local binaries without registry calls and caches explicit checks for one hour", async () => {
+    const home = useTestCliHome();
+    const binaryPath = join(home, ".local", "share", "pnpm", "codex");
+    const realBinaryPath = join(home, ".local", "share", "pnpm", "global", "5", "node_modules", "@openai", "codex", "bin", "codex.js");
+    const localOnly = join(dirname(binaryPath), "hoa-test-local-executable");
+    writeExecutable(localOnly, "exit 0");
+    expect(envInspector.findExecutable("hoa-test-local-executable")).toBe(localOnly);
+    vi.stubEnv("PATH", dirname(binaryPath));
+    writeExecutable(realBinaryPath, "printf 'codex-cli 0.90.0\\n'");
+    symlinkSync(realBinaryPath, binaryPath);
+    const fetchLatestVersion = vi.fn().mockResolvedValueOnce("0.100.0").mockResolvedValueOnce(null).mockResolvedValueOnce("0.101.0");
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value, getRunningSessionsForAgent: () => [], fetchLatestVersion,
+    });
+    const codex = (health: C.EnvironmentHealth) => health.agents.find(agent => agent.agentType === "codex");
+    const events: C.AgentCliInfo[] = [];
+    manager.onEvent(event => events.push(event.agent));
+    expect(codex(await manager.health())).toMatchObject({ binaryPath, realBinaryPath, installMethod: "pnpm-global", latestVersion: null });
+    expect(fetchLatestVersion).not.toHaveBeenCalled();
+    const options = { agentType: "codex" } as const;
+    expect(codex(await manager.checkUpdates(options))).toMatchObject({ latestVersion: "0.100.0", updateAvailable: true });
+    expect(fetchLatestVersion).toHaveBeenCalledWith("@openai/codex", expect.any(AbortSignal));
+    expect(events.map(agent => agent.maintenance?.phase)).toEqual(["checking", "succeeded"]);
+    expect(codex(await manager.health())).toMatchObject({ latestVersion: "0.100.0", updateAvailable: true });
+    await manager.checkUpdates(options);
+    expect(fetchLatestVersion).toHaveBeenCalledTimes(1);
+    expect(codex(await manager.checkUpdates({ ...options, force: true }))).toMatchObject({
+      latestVersion: "0.100.0", updateAvailable: true, latestCheckedAt: expect.any(String),
+    });
+    expect(fetchLatestVersion).toHaveBeenCalledTimes(2);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60 * 60 * 1_000);
+    expect(codex(await manager.checkUpdates(options))).toMatchObject({ latestVersion: "0.101.0" });
+    expect(fetchLatestVersion).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects updates while sessions for that agent are running", async () => {
+    const runCommand = vi.fn();
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value, runCommand,
+      getRunningSessionsForAgent: agentType => agentType === "codex" ? ["Debugging", "Planning"] : [],
+    });
+    await expect(manager.updateAgent("codex")).rejects.toMatchObject({
+      status: 409, code: "AGENT_BUSY", message: expect.stringContaining("Debugging, Planning"),
+    });
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  it("streams redacted progress, locks the agent, and re-probes after an update", async () => {
+    const home = useTestCliHome();
+    vi.stubEnv("OPENAI_API_KEY", "private-credential");
+    const binaryPath = join(home, "bin", "claude");
+    const realPath = join(home, ".local", "share", "claude", "versions", "claude");
+    writeExecutable(realPath, "printf '1.2.3 (Claude Code)\\n'");
+    mkdirSync(dirname(binaryPath));
+    symlinkSync(realPath, binaryPath);
+    let complete!: (exitCode: number) => void;
+    const exit = new Promise<number>(resolve => { complete = resolve; });
+    const runCommand = vi.fn<NonNullable<ConstructorParameters<typeof AgentMaintenanceManager>[0]["runCommand"]>>()
+      .mockImplementation(async (_, __, { onLine }) => {
+        for (let i = 0; i <= 120; i++) onLine(`Line ${i} private-credential`);
+        await exit;
+        writeExecutable(realPath, "printf '1.3.0 (Claude Code)\\n'");
+        return 0;
+      });
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value.replaceAll("private-credential", "[REDACTED]"),
+      getRunningSessionsForAgent: () => [], fetchLatestVersion: async () => "1.3.0", runCommand,
+    });
+    await manager.checkUpdates({ agentType: "claude-code" });
+    const events: C.AgentCliInfo[] = [];
+    manager.onEvent(event => events.push(event.agent));
+    const updating = manager.updateAgent("claude-code");
+    try {
+      await expect(manager.installAgent("claude-code")).rejects.toMatchObject({ status: 409, code: "AGENT_MAINTENANCE_IN_PROGRESS" });
+      await vi.waitFor(() => expect(events.at(-1)?.maintenance?.progressLine).toBe("Line 120 [REDACTED]"));
+      expect(events).toHaveLength(2);
+      expect(events[0]?.maintenance?.recentLogs).toEqual([]);
+      expect(runCommand).toHaveBeenCalledWith(binaryPath, ["update"], {
+        env: expect.objectContaining({ HOME: home }), onLine: expect.any(Function),
+      });
+      expect(runCommand.mock.calls[0]?.[2].env).not.toHaveProperty("OPENAI_API_KEY");
+    } finally {
+      complete(0);
+      await updating;
+    }
+    const result = await updating;
+    expect(result).toMatchObject({ version: "1.3.0 (Claude Code)", latestVersion: null, updateAvailable: false,
+      maintenance: { phase: "succeeded", action: "update", command: "claude update", finishedAt: expect.any(String) } });
+    expect(result.maintenance?.recentLogs).toHaveLength(120);
+    expect(result.maintenance?.recentLogs[0]).toBe("Line 1 [REDACTED]");
+    expect(events.at(-1)).toEqual(result);
+  });
+
+  it("returns a failed state with both output streams when a native updater exits unsuccessfully", async () => {
+    const home = useTestCliHome();
+    const bin = join(home, ".local", "bin", "codex");
+    const target = join(home, ".local", "share", "codex", "codex");
+    writeExecutable(target, [
+      "if [ \"$1\" = --version ]; then printf 'codex-cli 0.99.0\\n'; exit 0; fi",
+      "[ \"$#\" -eq 1 ] && [ \"$1\" = update ] || exit 1",
+      "printf 'stdout secret\\n'; printf 'stderr secret' >&2; exit 7",
+    ].join("\n"));
+    mkdirSync(dirname(bin));
+    symlinkSync(target, bin);
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value.replaceAll("secret", "[REDACTED]"), getRunningSessionsForAgent: () => [],
+    });
+    const result = await manager.updateAgent("codex");
+    expect(result.maintenance).toMatchObject({ phase: "failed", error: "Command exited with code 7" });
+    expect(result.maintenance?.recentLogs).toEqual(expect.arrayContaining(["stdout [REDACTED]", "stderr [REDACTED]"]));
+  });
+
+  it("reports an unresolved update when the executable on PATH remains outdated", async () => {
+    const home = useTestCliHome();
+    const bin = join(home, "bin", "claude");
+    const target = join(home, ".local", "share", "claude", "versions", "claude");
+    writeExecutable(target, "printf '1.2.3 (Claude Code)\n'");
+    mkdirSync(dirname(bin));
+    symlinkSync(target, bin);
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value, getRunningSessionsForAgent: () => [],
+      fetchLatestVersion: async () => "1.3.0", runCommand: async () => 0,
+    });
+    await manager.checkUpdates({ agentType: "claude-code" });
+    expect(await manager.updateAgent("claude-code")).toMatchObject({
+      updateAvailable: true, maintenance: { phase: "failed", error: expect.stringContaining("1.3.0") },
+    });
+  });
+
+  it("installs Codex using direct npm arguments and probes the installed executable", async () => {
+    const home = useTestCliHome();
+    const npm = join(home, "bin", "npm");
+    const binaryPath = join(home, "bin", "codex");
+    writeExecutable(npm, "exit 0");
+    vi.spyOn(envInspector, "probeAgentCli").mockResolvedValueOnce({
+      agentType: "codex", installed: false, binaryPath: null, realBinaryPath: null, version: null,
+    });
+    const runCommand = vi.fn(async () => {
+      writeExecutable(binaryPath, "printf 'codex-cli 0.100.0\\n'");
+      return 0;
+    });
+    const manager = new AgentMaintenanceManager({
+      hoaHome: join(dir, "hoa"), redact: value => value, getRunningSessionsForAgent: () => [], runCommand,
+    });
+    expect(await manager.installAgent("codex")).toMatchObject({
+      installed: true, binaryPath, version: "codex-cli 0.100.0", maintenance: { phase: "succeeded", action: "install" },
+    });
+    expect(runCommand).toHaveBeenCalledWith(npm, ["install", "-g", "@openai/codex@latest"], expect.any(Object));
+  });
+});
 
 describe("SqliteStore", () => {
   it("recovers interrupted state on reopen and preserves history without replay", async () => {
@@ -433,6 +649,173 @@ description: >-
   });
 });
 
+describe("RuntimeManager follow-up queue", () => {
+  it("queues, redacts, edits, reorders, and deletes follow-ups while the current turn runs", async () => {
+    const { runtime, session, agents } = setup();
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const first = await runtime.queueMessage(session.id, { content: "Follow up first-private-model-credential" });
+    const second = await runtime.queueMessage(session.id, { content: "Second" });
+    const third = await runtime.queueMessage(session.id, { content: "Third" });
+    await expect(runtime.queueMessage(session.id, { content: "  " })).rejects.toMatchObject({ status: 400 });
+    expect(first.content).not.toContain("first-private-model-credential");
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([first, second, third]);
+    expect(runtime.updateQueuedMessage(session.id, third.id, { content: "Edited", direction: "up" })).toEqual([
+      first, { ...third, content: "Edited" }, second,
+    ]);
+    expect(runtime.updateQueuedMessage(session.id, first.id, { direction: "down" }).map(item => item.id))
+      .toEqual([third.id, first.id, second.id]);
+    expect(runtime.deleteQueuedMessage(session.id, first.id)).toEqual([{ ...third, content: "Edited" }, second]);
+    expect(events.filter(event => event.type === "session.queue.updated").at(-1)).toEqual({
+      type: "session.queue.updated", sessionId: session.id, queuedMessages: [{ ...third, content: "Edited" }, second],
+    });
+    expect(agents[0]?.sent).toEqual(["Active"]);
+    await expect(runtime.updateAgent("codex")).rejects.toMatchObject({
+      status: 409, code: "AGENT_BUSY", message: expect.stringContaining(session.title),
+    });
+    agents[0]!.complete();
+    await vi.waitFor(() => expect(agents[0]?.sent).toEqual(["Active", "Edited"]));
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([second]);
+    agents[0]!.complete();
+    await vi.waitFor(() => expect(agents[0]?.sent).toEqual(["Active", "Edited", "Second"]));
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([]);
+  });
+
+  it("drains once delivery settles and when a message arrives just after completion", async () => {
+    const agent = new MockAgent(1010);
+    const { runtime, session } = setup({ createTransport: () => agent });
+    let release!: () => void;
+    const delivering = new Promise<void>(resolve => { release = resolve; });
+    agent.beforeSend = () => delivering;
+    const send = runtime.sendMessage(session.id, { content: "Active" });
+    try {
+      await vi.waitFor(() => expect(agent.sent).toEqual(["Active"]));
+      const followUp = await runtime.queueMessage(session.id, { content: "Before completion" });
+      agent.complete();
+      await nextImmediate();
+      expect(runtime.getSession(session.id).queuedMessages).toEqual([followUp]);
+    } finally {
+      release();
+    }
+    await send;
+    await vi.waitFor(() => expect(agent.sent).toEqual(["Active", "Before completion"]));
+    agent.complete();
+    await runtime.queueMessage(session.id, { content: "After completion" });
+    await vi.waitFor(() => expect(agent.sent).toEqual(["Active", "Before completion", "After completion"]));
+  });
+
+  it.each(["cancel", "error"] as const)("preserves follow-ups after %s", async outcome => {
+    const { runtime, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const first = await runtime.queueMessage(session.id, { content: "First queued" });
+    if (outcome === "cancel") await runtime.cancelSession(session.id);
+    else agents[0]!.emit({ type: "turn_completed", status: "error", error: "Turn failed" });
+    await nextImmediate();
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([first]);
+    expect(agents[0]?.sent).toEqual(["Active"]);
+
+    if (outcome === "error") {
+      runtime.deleteQueuedMessage(session.id, first.id);
+      const second = await runtime.queueMessage(session.id, { content: "Queued after error" });
+      await nextImmediate();
+      expect(runtime.getSession(session.id).queuedMessages).toEqual([second]);
+      expect(agents[0]?.sent).toEqual(["Active"]);
+    }
+  });
+
+  it("interrupts the current turn to promote a selected follow-up immediately", async () => {
+    const { runtime, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const first = await runtime.queueMessage(session.id, { content: "First queued" });
+    const second = await runtime.queueMessage(session.id, { content: "Promote me" });
+    await expect(runtime.promoteQueuedMessage(session.id, second.id)).resolves.toMatchObject({ content: "Promote me", role: "user" });
+    expect(agents[0]?.interrupts).toBe(1);
+    expect(agents[1]?.sent).toEqual(["Promote me"]);
+    expect(runtime.getSession(session.id)).toMatchObject({ queuedMessages: [first], messages: expect.arrayContaining([
+      expect.objectContaining({ role: "assistant", status: "interrupted" }),
+    ]) });
+    agents[1]!.complete();
+    await vi.waitFor(() => expect(agents[1]?.sent).toEqual(["Promote me", "First queued"]));
+  });
+
+  it("keeps an unsent promoted item queued when Stop races with the old turn's interruption", async () => {
+    const { runtime, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const item = await runtime.queueMessage(session.id, { content: "Follow-up" });
+    let release!: () => void;
+    const interrupted = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(agents[0]!, "interrupt").mockReturnValueOnce(interrupted);
+    const promotion = runtime.promoteQueuedMessage(session.id, item.id);
+    const rejection = expect(promotion).rejects.toMatchObject({ code: "TURN_CANCELLED" });
+    const stopped = runtime.cancelSession(session.id);
+    release();
+    await Promise.all([rejection, stopped]);
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([item]);
+    expect(agents.flatMap(agent => agent.sent)).toEqual(["Active"]);
+  });
+
+  it.each(["automatic", "promotion"] as const)("does not requeue a committed message after %s delivery fails", async (mode) => {
+    const { runtime, session, agents } = setup({
+      createTransport: () => {
+        const agent = new MockAgent(1010 + agents.length);
+        agent.beforeSend = async () => {
+          if (agent.sent.at(-1) === "Follow-up") throw new Error("Transport failed");
+        };
+        agents.push(agent);
+        return agent;
+      },
+    });
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const item = await runtime.queueMessage(session.id, { content: "Follow-up" });
+    if (mode === "promotion") {
+      await expect(runtime.promoteQueuedMessage(session.id, item.id)).rejects.toMatchObject({ code: "AGENT_ERROR" });
+    } else {
+      agents[0]!.complete();
+      await vi.waitFor(() => expect(runtime.getSession(session.id).session.status).toBe("error"));
+    }
+    await nextImmediate();
+    const detail = runtime.getSession(session.id);
+    expect(detail.queuedMessages).toEqual([]);
+    expect(detail.messages.filter(message => message.role === "user").map(message => message.content))
+      .toEqual(["Active", "Follow-up"]);
+  });
+
+  it("restores messages to the head if automatic delivery or promotion fails", async () => {
+    const { runtime, workspace, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Active" });
+    const first = await runtime.queueMessage(session.id, { content: "First queued" });
+    const second = await runtime.queueMessage(session.id, { content: "Promote me" });
+    const events: C.QueuedSessionMessage[][] = [];
+    runtime.onEvent(event => { if (event.type === "session.queue.updated") events.push(event.queuedMessages); });
+    writeFileSync(join(workspace.rootPath, ".mcp.json"), '{"mcpServers":{"outside":{"command":"mock"}}}');
+    agents[0]!.complete();
+    await vi.waitFor(() => expect(events).toEqual([[second], [first, second]]));
+    await expect(runtime.promoteQueuedMessage(session.id, second.id)).rejects.toMatchObject({ code: "UNAUTHORIZED_MCP_DETECTED" });
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([second, first]);
+  });
+
+  it("clears queues when clearing or deleting a session or closing its workspace", async () => {
+    const { runtime, workspace, session } = setup();
+    const deleted = runtime.createSession({ workspaceId: workspace.id });
+    const closed = runtime.createSession({ workspaceId: workspace.id });
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.queueMessage(session.id, { content: "Clear me" });
+    await runtime.clearSession(session.id);
+    await runtime.queueMessage(deleted.id, { content: "Delete me" });
+    await runtime.deleteSession(deleted.id);
+    await runtime.queueMessage(closed.id, { content: "Close me" });
+    await runtime.closeWorkspace(workspace.id);
+    await expect(runtime.queueMessage(closed.id, { content: "Closed" })).rejects.toMatchObject({ code: "WORKSPACE_CLOSED" });
+    expect(runtime.getSession(session.id).queuedMessages).toEqual([]);
+    expect(runtime.getSession(closed.id).queuedMessages).toEqual([]);
+    for (const sessionId of [session.id, deleted.id, closed.id]) {
+      expect(events).toContainEqual({ type: "session.queue.updated", sessionId, queuedMessages: [] });
+    }
+  });
+});
+
 describe("RuntimeManager", () => {
   it("auto-starts enabled MCP services before agent launch and reclaims them on deletion and shutdown", async () => {
     const { runtime, workspace, session, agents } = setup();
@@ -654,6 +1037,53 @@ describe("RuntimeManager", () => {
     expect(runtime.getSession(session.id).session.nativeSessionId).toBeNull();
   });
 
+  it("withholds incomplete credential fragments in streamed thinking and broadcasts only redacted text", async () => {
+    const { runtime, session, agents } = setup();
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.sendMessage(session.id, { content: "Summarize the report" });
+    const agent = agents[0]!;
+    agent.emit({ type: "thinking_delta", delta: "Comparing first-private-" });
+    expect(runtime.getSession(session.id).messages.at(-1)?.thinking).toBe("Comparing ");
+    agent.emit({ type: "thinking_delta", delta: "model-credential and sk" });
+    agent.emit({ type: "thinking_delta", delta: "-fake-credential.\n" });
+    const thinking = runtime.getSession(session.id).messages.at(-1)?.thinking;
+    expect(thinking).toBe("Comparing [REDACTED] and [REDACTED].\n");
+    expect(JSON.stringify(events)).not.toMatch(/first-private-|model-credential|sk-fake-credential/);
+    agent.complete();
+    expect(runtime.getSession(session.id).messages.at(-1)?.thinking).toBe(thinking);
+  });
+
+  it("streams thinking, live activity phases, and tool timing through completion", async () => {
+    const { runtime, session, agents } = setup();
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.sendMessage(session.id, { content: "run exploit" });
+    const agent = agents[0]!;
+    expect(runtime.getSession(session.id).activity?.phase).toBe("thinking");
+
+    agent.emit({ type: "thinking_delta", delta: "Checking binary protections\n" });
+    expect(events).toContainEqual(expect.objectContaining({ type: "session.message.thinking_delta", sessionId: session.id }));
+    expect(runtime.getSession(session.id).messages.at(-1)?.thinking).toBe("Checking binary protections\n");
+
+    agent.emit({ type: "tool_call", toolCall: { id: "t1", name: "Bash", input: { command: "python3 exp.py" }, status: "running" } });
+    expect(runtime.getSession(session.id).activity).toMatchObject({ phase: "running_tool", detail: "python3 exp.py" });
+
+    agent.emit({ type: "tool_output_delta", toolCallId: "t1", delta: "leaked libc=0x7f0000\n" });
+    expect(runtime.getSession(session.id).activity?.detail).toContain("leaked libc=0x7f0000");
+
+    agent.emit({ type: "status", status: "compacting", detail: "Compacting history" });
+    expect(runtime.getSession(session.id).activity?.phase).toBe("compacting");
+
+    agent.emit({ type: "tool_call", toolCall: { id: "t1", name: "Bash", input: { command: "python3 exp.py" }, status: "completed", output: "done" } });
+    const finishedTool = runtime.getSession(session.id).messages.at(-1)?.toolCalls[0];
+    expect(finishedTool?.startedAt).toEqual(expect.any(String));
+    expect(finishedTool?.completedAt).toEqual(expect.any(String));
+
+    agent.complete();
+    expect(runtime.getSession(session.id).activity).toBeNull();
+  });
+
   it("merges MCP policies without carrying a session override into other sessions", async () => {
     const { runtime, workspace, session, agents } = setup();
     const defaultServer = runtime.createMcpServer({ name: "default", transport: "stdio", command: "mock" });
@@ -761,6 +1191,45 @@ describe("HTTP request handler", () => {
       body: headers["Content-Type"] === "application/json; charset=utf-8" ? JSON.parse(String(res.body)) : res.body,
     }));
   }
+
+  it("exposes manual CLI maintenance and authenticated follow-up queue routes", async () => {
+    const home = useTestCliHome();
+    writeExecutable(join(home, "bin", "codex"), "printf 'codex-cli 0.99.0\\n'");
+    const registryFetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ version: "0.100.0" }) });
+    vi.stubGlobal("fetch", registryFetch);
+    const { runtime, session, agents } = setup();
+    const handler = createRequestHandler(runtime, { authToken: "local-token" });
+    const auth = "Bearer local-token";
+    const request = (method: string, path: string, body?: unknown) => invoke(handler, method, path, { auth, body });
+    const maintenancePath = "/api/environment/agents";
+    const queuePath = `/api/sessions/${session.id}/queue`;
+
+    expect(await request("GET", "/api/health")).toMatchObject({ status: 200 });
+    expect(registryFetch).not.toHaveBeenCalled();
+    expect(await request("POST", maintenancePath + "/check-updates", { agentType: "codex", force: true })).toMatchObject({
+      status: 200, body: { agents: expect.arrayContaining([expect.objectContaining({ agentType: "codex", updateAvailable: true })]) },
+    });
+    expect(registryFetch).toHaveBeenCalledWith("https://registry.npmjs.org/%40openai%2Fcodex/latest", { signal: expect.any(AbortSignal) });
+    expect(await request("POST", maintenancePath + "/unsupported/update")).toMatchObject({ status: 400 });
+    expect(await request("POST", maintenancePath + "/unsupported/install")).toMatchObject({ status: 400 });
+    expect(await request("POST", maintenancePath + "/codex/install")).toMatchObject({ status: 400 });
+    await runtime.sendMessage(session.id, { content: "Active" });
+    expect(await request("POST", maintenancePath + "/codex/update")).toMatchObject({ status: 409, body: { error: { code: "AGENT_BUSY" } } });
+
+    expect(await invoke(handler, "POST", queuePath, { body: { content: "Unauthorized" } })).toMatchObject({ status: 401 });
+    const first = await request("POST", queuePath, { content: "First" });
+    const second = await request("POST", queuePath, { content: "Second" });
+    expect(first).toMatchObject({ status: 200, body: { id: expect.any(String), sessionId: session.id, content: "First" } });
+    expect(second.status).toBe(200);
+    expect(await request("PATCH", `${queuePath}/${second.body.id}`, { direction: "up", content: "Edited" })).toMatchObject({
+      status: 200, body: [{ ...second.body, content: "Edited" }, first.body],
+    });
+    expect(await request("DELETE", `${queuePath}/${first.body.id}`)).toMatchObject({ status: 200, body: [{ id: second.body.id }] });
+    expect(await request("POST", `${queuePath}/${second.body.id}/promote`)).toMatchObject({
+      status: 200, body: { content: "Edited", sessionId: session.id, role: "user" },
+    });
+    expect(agents[0]?.interrupts).toBe(1);
+  });
 
   it("matches desktop readiness authentication, CORS-independent API auth, and loopback static injection", async () => {
     const { runtime } = setup();

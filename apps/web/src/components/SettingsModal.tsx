@@ -1,10 +1,15 @@
 import {
+  ArrowUpCircle,
   CheckCircle2,
+  Copy,
   Cpu,
+  Download,
   FileJson,
   FlaskConical,
+  Loader2,
   MonitorCog,
   Network,
+  Palette,
   Pencil,
   Play,
   Plus,
@@ -41,6 +46,7 @@ import {
 } from "../config/modelPresets";
 import { cn } from "../lib/cn";
 import { agentName, protocolLabel, useWorkbench, type SettingsTab } from "../state";
+import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel";
 import { Badge, Button, Input, ModalShell } from "./ui/primitives";
 
 function parseMcpArgs(input: string): string[] {
@@ -230,6 +236,17 @@ const mcpServiceActions = {
   restart: api.restartMcpService,
 };
 
+const agentInstallMethodLabels: Record<string, string> = {
+  native: "官方原生安装",
+  "npm-global": "npm 全局",
+  "pnpm-global": "pnpm 全局",
+  "bun-global": "Bun 全局",
+  "yarn-global": "Yarn 全局",
+  homebrew: "Homebrew",
+  unknown: "自定义路径",
+  "not-installed": "未安装",
+};
+
 export function SettingsModal({
   open,
   tab,
@@ -241,7 +258,19 @@ export function SettingsModal({
   onTabChange: (tab: SettingsTab) => void;
   onClose: () => void;
 }) {
-  const { data, refresh, report, reconnectBackend, confirm } = useWorkbench();
+  const {
+    data,
+    appearance,
+    updateAppearance,
+    notificationMode,
+    persistDrafts,
+    updateDraftPersistence,
+    updateNotificationMode,
+    refresh,
+    report,
+    reconnectBackend,
+    confirm,
+  } = useWorkbench();
 
   // Model form state (create or edit)
   const [modelFormOpen, setModelFormOpen] = useState(false);
@@ -291,9 +320,74 @@ export function SettingsModal({
   const mcpFormRef = useRef<HTMLDivElement>(null);
   const mcpFormBusy = detectingMcp || savingMcp;
 
-  // Electron WSL state
+  // Electron WSL state & Agent CLI manual maintenance state
   const [wslState, setWslState] = useState<WslState | null>(null);
   const [busyWsl, setBusyWsl] = useState(false);
+  const [checkingAgentUpdates, setCheckingAgentUpdates] = useState(false);
+  const [busyAgentAction, setBusyAgentAction] = useState<AgentType | null>(null);
+  const [expandedAgentLogIds, setExpandedAgentLogIds] = useState<Set<AgentType>>(() => new Set());
+
+  const handleCheckAgentUpdates = async (force = true) => {
+    setCheckingAgentUpdates(true);
+    try {
+      await api.checkAgentUpdates({ force });
+      await refresh();
+    } catch (err) {
+      report(err);
+    } finally {
+      setCheckingAgentUpdates(false);
+    }
+  };
+
+  const handleUpdateAgentCli = async (agentType: AgentType, commandPreview: string | null | undefined) => {
+    const label = agentName(agentType);
+    const ok = await confirm(
+      `更新 ${label} CLI`,
+      commandPreview
+        ? `即将执行升级命令：\n${commandPreview}\n\n若有该 Agent 正在运行的会话将被自动拦截保护。确认开始更新吗？`
+        : `确认开始更新 ${label} CLI 吗？`,
+      "开始更新",
+    );
+    if (!ok) return;
+    setBusyAgentAction(agentType);
+    setExpandedAgentLogIds(prev => new Set(prev).add(agentType));
+    try {
+      const updated = await api.updateAgent(agentType);
+      await refresh();
+      if (updated.maintenance?.phase === "failed" && updated.maintenance.error) {
+        report(`${label} 更新失败：${updated.maintenance.error}`);
+      }
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyAgentAction(null);
+    }
+  };
+
+  const handleInstallAgentCli = async (agentType: AgentType, commandPreview: string | null | undefined) => {
+    const label = agentName(agentType);
+    const ok = await confirm(
+      `安装 ${label} CLI`,
+      commandPreview
+        ? `即将执行官方安装命令：\n${commandPreview}\n\n此操作将访问官方安装源并写入本机用户目录，确认继续吗？`
+        : `确认安装 ${label} CLI 吗？`,
+      "开始安装",
+    );
+    if (!ok) return;
+    setBusyAgentAction(agentType);
+    setExpandedAgentLogIds(prev => new Set(prev).add(agentType));
+    try {
+      const updated = await api.installAgent(agentType);
+      await refresh();
+      if (updated.maintenance?.phase === "failed" && updated.maintenance.error) {
+        report(`${label} 安装失败：${updated.maintenance.error}`);
+      }
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusyAgentAction(null);
+    }
+  };
 
   useEffect(() => {
     if (!open || !window.hoaDesktop) return;
@@ -617,6 +711,7 @@ export function SettingsModal({
   const navItems = [
     { id: "models" as const, label: "模型连接", icon: Cpu, count: data.modelConnections.length },
     { id: "mcp" as const, label: "MCP 资源库", icon: Network, count: data.mcpServers.length },
+    { id: "appearance" as const, label: "外观与主题", icon: Palette },
     { id: "environment" as const, label: "WSL2 与环境", icon: MonitorCog },
   ];
 
@@ -1348,19 +1443,53 @@ export function SettingsModal({
           </div>
         )}
 
+        {tab === "appearance" && (
+          <>
+            <AppearanceSettingsPanel
+              appearance={appearance}
+              onChange={updateAppearance}
+              notificationMode={notificationMode}
+              onNotificationModeChange={updateNotificationMode}
+            />
+            <label className="mt-4 flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-[var(--border)] p-3">
+              <span>
+                <span className="block text-[12px] font-medium">重启后恢复未发送的草稿</span>
+                <span className="text-[11px] text-[var(--muted-foreground)]">开启后，草稿原文保存在本机。关闭时清除已保存的草稿。</span>
+              </span>
+              <input type="checkbox" checked={persistDrafts} onChange={e => updateDraftPersistence(e.target.checked)} />
+            </label>
+          </>
+        )}
+
         {tab === "environment" && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-[14px] font-semibold text-[var(--foreground)]">WSL2 与本地运行时</h3>
                 <p className="mt-0.5 text-[12px] text-[var(--muted-foreground)]">
-                  仅检测本机组件状态，绝不在后台静默下载或上传遥测。
+                  默认仅探测本机组件，绝不在后台静默联网；仅在你手动点击「检查更新」或「一键更新/安装」时访问官方源。
                 </p>
               </div>
-              <Button variant="outline" size="sm" onClick={() => void refresh()}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>重新探测</span>
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={checkingAgentUpdates}
+                  onClick={() => void handleCheckAgentUpdates(true)}
+                  title="手动按需查询 npm registry 对比 Claude Code 与 Codex 最新版本"
+                >
+                  {checkingAgentUpdates ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                  )}
+                  <span>{checkingAgentUpdates ? "检查中…" : "检查 Agent 更新"}</span>
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => void refresh()}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>重新探测</span>
+                </Button>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1379,7 +1508,7 @@ export function SettingsModal({
                 <div className="text-[11px] text-[var(--muted-foreground)]">工作台联网边界</div>
                 <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
                   <ShieldCheck className="h-4 w-4" />
-                  <span>所有云端/遥测功能已剥离</span>
+                  <span>零后台遥测 · 更新手动触发</span>
                 </div>
                 <div className="truncate font-mono-code text-[11px] text-[var(--muted-foreground)]">
                   数据目录：{data.environment.hoaHome}
@@ -1387,23 +1516,161 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 space-y-2.5">
-              <div className="text-[12px] font-semibold text-[var(--foreground)]">已检测的 Agent CLI</div>
-              {data.environment.agents.map(a => (
-                <div key={a.agentType} className="flex items-center justify-between gap-2 text-[12px]">
-                  <div>
-                    <span className="font-medium text-[var(--foreground)]">{agentName(a.agentType)}</span>
-                    {a.binaryPath && (
-                      <span className="ml-2 font-mono-code text-[11px] text-[var(--muted-foreground)]">
-                        {a.binaryPath}
-                      </span>
-                    )}
-                  </div>
-                  <Badge tone={a.installed ? "success" : "danger"}>
-                    {a.installed ? a.version || "已安装" : "未安装"}
-                  </Badge>
-                </div>
-              ))}
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-[12px] font-semibold text-[var(--foreground)]">Agent CLI 版本与维护</div>
+                <span className="text-[11px] text-[var(--muted-foreground)]">
+                  更新前自动校验是否存在运行中的对应会话
+                </span>
+              </div>
+              <div className="space-y-2.5">
+                {data.environment.agents.map(a => {
+                  const maint = a.maintenance;
+                  const isRunningMaint =
+                    busyAgentAction === a.agentType ||
+                    maint?.phase === "updating" ||
+                    maint?.phase === "installing" ||
+                    maint?.phase === "checking";
+                  const showLogs = expandedAgentLogIds.has(a.agentType);
+                  const methodLabel = a.installMethod
+                    ? agentInstallMethodLabels[a.installMethod] ?? a.installMethod
+                    : a.installed
+                      ? "已检测"
+                      : "未安装";
+                  const cmdToDisplay = a.installed ? a.updateCommand : a.installCommand;
+                  return (
+                    <div
+                      key={a.agentType}
+                      className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--canvas)] p-3 text-[12px]"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[var(--foreground)]">{agentName(a.agentType)}</span>
+                            <Badge tone={a.installed ? "success" : "danger"}>
+                              {a.installed ? a.version || "已安装" : "未安装"}
+                            </Badge>
+                            <Badge tone="neutral">{methodLabel}</Badge>
+                            {a.updateAvailable && a.latestVersion && (
+                              <Badge tone="accent">可更新至 v{a.latestVersion.replace(/^v/, "")}</Badge>
+                            )}
+                            {a.installed && !a.updateAvailable && a.latestVersion && (
+                              <Badge tone="success">已是最新 (v{a.latestVersion.replace(/^v/, "")})</Badge>
+                            )}
+                          </div>
+                          {a.binaryPath && (
+                            <div className="truncate font-mono-code text-[11px] text-[var(--muted-foreground)]">
+                              {a.binaryPath}
+                              {a.realBinaryPath && a.realBinaryPath !== a.binaryPath ? ` → ${a.realBinaryPath}` : ""}
+                            </div>
+                          )}
+                          {a.error && (
+                            <div className="text-[11px] text-amber-400">{a.error}</div>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          {a.installed && a.canUpdate && (
+                            <Button
+                              variant={a.updateAvailable ? "default" : "outline"}
+                              size="xs"
+                              disabled={isRunningMaint}
+                              onClick={() => void handleUpdateAgentCli(a.agentType, a.updateCommand)}
+                            >
+                              {isRunningMaint ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <ArrowUpCircle className="h-3 w-3" />
+                              )}
+                              <span>{a.updateAvailable ? "一键更新" : "重新更新"}</span>
+                            </Button>
+                          )}
+                          {!a.installed && a.installCommand && (
+                            <Button
+                              variant="default"
+                              size="xs"
+                              disabled={isRunningMaint}
+                              onClick={() => void handleInstallAgentCli(a.agentType, a.installCommand)}
+                            >
+                              {isRunningMaint ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3" />
+                              )}
+                              <span>一键安装</span>
+                            </Button>
+                          )}
+                          {cmdToDisplay && (
+                            <Button
+                              variant="ghost-muted"
+                              size="xs"
+                              onClick={() => void navigator.clipboard.writeText(cmdToDisplay).catch(() => undefined)}
+                              title={`复制命令：${cmdToDisplay}`}
+                            >
+                              <Copy className="h-3 w-3" />
+                              <span>复制命令</span>
+                            </Button>
+                          )}
+                          {maint && maint.recentLogs.length > 0 && (
+                            <Button
+                              variant="ghost-muted"
+                              size="xs"
+                              onClick={() =>
+                                setExpandedAgentLogIds(prev => {
+                                  const next = new Set(prev);
+                                  if (next.has(a.agentType)) next.delete(a.agentType);
+                                  else next.add(a.agentType);
+                                  return next;
+                                })
+                              }
+                            >
+                              <Terminal className="h-3 w-3" />
+                              <span>{showLogs ? "隐藏日志" : "日志"}</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {cmdToDisplay && (
+                        <div className="truncate rounded-md border border-[var(--border)]/70 bg-[var(--surface)] px-2.5 py-1 font-mono-code text-[11px] text-[var(--muted-foreground)]">
+                          $ {cmdToDisplay}
+                        </div>
+                      )}
+
+                      {maint && (maint.phase === "updating" || maint.phase === "installing") && (
+                        <div className="flex items-center gap-2 rounded-md border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 px-2.5 py-1.5 text-[11px] text-[var(--foreground)]">
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                          <span className="truncate font-mono-code">
+                            {maint.progressLine || "正在执行升级命令，请稍候…"}
+                          </span>
+                        </div>
+                      )}
+
+                      {maint?.phase === "succeeded" && maint.action && maint.action !== "check" && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {maint.action === "install" ? "安装完成" : "更新完成"}，已自动重新探测本地版本。
+                          </span>
+                        </div>
+                      )}
+
+                      {maint?.phase === "failed" && maint.error && (
+                        <div className="flex items-start gap-1.5 text-[11px] text-rose-400">
+                          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span className="break-words">{maint.error}</span>
+                        </div>
+                      )}
+
+                      {showLogs && maint && maint.recentLogs.length > 0 && (
+                        <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-code text-[10.5px] text-[var(--muted-foreground)]">
+                          {maint.recentLogs.join("\n")}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             {wslState && (

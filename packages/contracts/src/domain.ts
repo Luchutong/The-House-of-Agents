@@ -211,6 +211,29 @@ export interface ToolCallRecord {
   status: "pending" | "approved" | "denied" | "running" | "completed" | "error" | "interrupted";
   output?: string;
   isError?: boolean;
+  startedAt?: string;
+  completedAt?: string;
+  parentToolCallId?: string;
+}
+
+export type SessionActivityPhase =
+  | "starting_mcp"
+  | "launching_agent"
+  | "verifying_mcp"
+  | "thinking"
+  | "running_tool"
+  | "compacting"
+  | "responding"
+  | "waiting_approval";
+
+export interface SessionActivity {
+  sessionId: string;
+  messageId?: string;
+  phase: SessionActivityPhase;
+  label: string;
+  detail?: string;
+  startedAt: string;
+  updatedAt: string;
 }
 
 export interface SessionMessage {
@@ -218,12 +241,20 @@ export interface SessionMessage {
   sessionId: string;
   role: MessageRole;
   content: string;
+  thinking?: string;
   toolCalls: ToolCallRecord[];
   modelConnectionId: string | null;
   modelId: string | null;
   status: "streaming" | "completed" | "interrupted" | "error";
   createdAt: string;
   updatedAt: string;
+}
+
+export interface QueuedSessionMessage {
+  id: string;
+  sessionId: string;
+  content: string;
+  createdAt: string;
 }
 
 export interface ApprovalRequest {
@@ -288,11 +319,41 @@ export interface TerminalSessionInfo {
   createdAt: string;
 }
 
+export type AgentInstallMethod =
+  | "native"
+  | "npm-global"
+  | "pnpm-global"
+  | "bun-global"
+  | "yarn-global"
+  | "homebrew"
+  | "unknown"
+  | "not-installed";
+
+export interface AgentMaintenanceState {
+  phase: "idle" | "checking" | "updating" | "installing" | "succeeded" | "failed";
+  action: "check" | "update" | "install" | null;
+  command: string | null;
+  progressLine: string | null;
+  recentLogs: string[];
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+}
+
 export interface AgentCliInfo {
   agentType: AgentType;
   installed: boolean;
   binaryPath: string | null;
+  realBinaryPath?: string | null;
   version: string | null;
+  installMethod?: AgentInstallMethod;
+  latestVersion?: string | null;
+  updateAvailable?: boolean;
+  canUpdate?: boolean;
+  updateCommand?: string | null;
+  installCommand?: string | null;
+  latestCheckedAt?: string | null;
+  maintenance?: AgentMaintenanceState;
   error?: string;
 }
 

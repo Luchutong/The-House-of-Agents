@@ -2,7 +2,7 @@ import type { Session, SessionDetailResponse } from "@hoa/contracts";
 import { ArrowUp, ArrowUpRight, LoaderCircle, Plus, Square, Trash2 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { cn } from "../lib/cn";
-import { ToolWorkLog } from "./ToolWorkLog";
+import { LiveWorkingBar, ToolWorkLog } from "./ToolWorkLog";
 import { Badge, Button, CopyButton, MarkdownContent, StatusDot } from "./ui/primitives";
 
 export interface SideChatPanelProps {
@@ -239,17 +239,25 @@ export function SideChatPanel({
                     </div>
                   )}
                 </div>
-                {message.toolCalls.length > 0 && (
-                  <ToolWorkLog toolCalls={message.toolCalls} streaming={message.status === "streaming"} compact />
+                {(message.toolCalls.length > 0 || message.thinking || message.status === "streaming") && (
+                  <ToolWorkLog
+                    toolCalls={message.toolCalls}
+                    thinking={message.thinking}
+                    activity={message.status === "streaming" ? activeDetail?.activity : null}
+                    startedAt={message.createdAt}
+                    completedAt={message.status !== "streaming" ? message.updatedAt : undefined}
+                    streaming={message.status === "streaming"}
+                    compact
+                  />
                 )}
                 {message.content && <div className="[&_.hoa-markdown]:text-[12px]"><MarkdownContent content={message.content} /></div>}
               </div>
             ))}
-            {messages && busy && !streaming && (
-              <div role="status" className="flex items-center gap-1.5 text-[11px] text-[var(--muted-foreground)]">
-                <LoaderCircle aria-hidden="true" className="size-3 motion-safe:animate-spin" />
-                {sessionStatus === "waiting_approval" ? "等待审批…" : "生成中…"}
-              </div>
+            {messages && (busy || activeDetail?.activity) && !streaming && (
+              <LiveWorkingBar
+                activity={activeDetail?.activity}
+                fallbackLabel={sessionStatus === "waiting_approval" ? "等待审批确认…" : "正在启动侧聊…"}
+              />
             )}
           </div>
         </div>

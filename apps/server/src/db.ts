@@ -23,9 +23,9 @@ export interface ProviderIdentity {
 type Table = "competition_groups" | "model_connections" | "mcp_servers" | "workspaces"
   | "sessions" | "messages" | "approvals" | "workspace_mcp_policies" | "session_mcp_overrides";
 
-export function interruptTools(message: SessionMessage): SessionMessage["toolCalls"] {
+export function interruptTools(message: SessionMessage, timestamp = new Date().toISOString()): SessionMessage["toolCalls"] {
   return message.toolCalls.map(tool => ["pending", "approved", "running"].includes(tool.status)
-    ? { ...tool, status: "interrupted" } : tool);
+    ? { ...tool, status: "interrupted", completedAt: tool.completedAt ?? timestamp } : tool);
 }
 
 export class SqliteStore {

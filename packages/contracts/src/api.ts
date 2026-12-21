@@ -17,7 +17,9 @@ import type {
   McpTransportType,
   McpVerificationReport,
   ModelConnection,
+  QueuedSessionMessage,
   Session,
+  SessionActivity,
   SessionMcpOverride,
   SessionMessage,
   TerminalSessionInfo,
@@ -35,6 +37,7 @@ export interface BootstrapSnapshot {
   mcpServers: McpServerDef[];
   mcpServices: McpServiceRuntime[];
   pendingApprovals: ApprovalRequest[];
+  activeTurnCount?: number;
   terminals: TerminalSessionInfo[];
 }
 
@@ -117,6 +120,20 @@ export interface SendMessageInput {
   content: string;
   /** Explicit override allowing detected project auto-discovery MCPs (default: false -> fail closed) */
   allowUnauthorizedProjectMcp?: boolean;
+}
+
+export interface QueueMessageInput {
+  content: string;
+}
+
+export interface UpdateQueuedMessageInput {
+  content?: string;
+  direction?: "up" | "down";
+}
+
+export interface CheckAgentUpdatesInput {
+  agentType?: AgentType;
+  force?: boolean;
 }
 
 export interface CreateModelConnectionInput {
@@ -224,6 +241,8 @@ export interface SessionDetailResponse {
   mcpOverrides: SessionMcpOverride[];
   mcpReport: McpVerificationReport | null;
   approvals: ApprovalRequest[];
+  activity?: SessionActivity | null;
+  queuedMessages?: QueuedSessionMessage[];
 }
 
 export interface WorkspaceDetailResponse {
@@ -279,6 +298,7 @@ export const API_ROUTES = {
   readiness: "/.well-known/hoa/desktop-readiness",
   health: "/api/health",
   bootstrap: "/api/bootstrap",
+  environment: "/api/environment",
   fsBrowse: "/api/fs/browse",
   fsMkdir: "/api/fs/mkdir",
   groups: "/api/groups",

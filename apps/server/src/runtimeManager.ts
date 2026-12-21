@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { AgentMaintenanceManager } from "./agentMaintenance.js";
 import { interruptTools, SqliteStore, type ProviderIdentity, type SessionState } from "./db.js";
 import { findAgentBinary, inspectEnvironmentHealth } from "./envInspector.js";
 import { invalid, missing, ServerError } from "./errors.js";
@@ -33,10 +34,13 @@ interface RuntimeEntry {
 
 interface Turn {
   workspaceId: string;
+  agentType: C.AgentType;
   cancelled: boolean;
   started: boolean;
+  committed?: boolean;
+  rawThinking?: string;
   deliverySettled?: boolean;
-  finished?: boolean;
+  outcome?: TurnStatus;
   launch?: RuntimeEntry;
   delivery?: Promise<C.SessionMessage>;
   cancelTask?: Promise<void>;
@@ -110,10 +114,15 @@ export class RuntimeManager {
   readonly secrets: SecretStore;
   readonly terminals: TerminalManager;
   private readonly mcpServices: McpServiceManager;
+  private readonly agentMaintenance: AgentMaintenanceManager;
   private readonly knownSecrets: Set<string>;
   private readonly listeners = new Set<(event: C.ServerEvent) => void>();
   private readonly runtimes = new Map<string, RuntimeEntry>();
   private readonly turns = new Map<string, Turn>();
+  private readonly messageQueues = new Map<string, C.QueuedSessionMessage[]>();
+  private readonly queuedDrains = new Map<string, ReturnType<typeof setImmediate>>();
+  private readonly promotingSessions = new Map<string, { cancelled: boolean }>();
+  private readonly activities = new Map<string, C.SessionActivity>();
   private readonly closingWorkspaces = new Map<string, Promise<C.CloseWorkspaceResult>>();
   private readonly deletingWorkspaces = new Set<string>();
   private readonly deletingSessions = new Set<string>();
@@ -125,6 +134,7 @@ export class RuntimeManager {
   private readonly probeModel: NonNullable<RuntimeManagerOptions["probeModel"]>;
   private readonly unsubscribeTerminals: () => void;
   private readonly unsubscribeMcpServices: () => void;
+  private readonly unsubscribeAgentMaintenance: () => void;
   private shutdownTask?: Promise<void>;
   private shuttingDown = false;
 
@@ -148,6 +158,21 @@ export class RuntimeManager {
     });
     this.mcpServices = new McpServiceManager(line => this.redact(line));
     this.unsubscribeMcpServices = this.mcpServices.onEvent(event => this.emit(event));
+    this.agentMaintenance = new AgentMaintenanceManager({
+      hoaHome: this.hoaHome,
+      redact: line => this.redact(line),
+      onCliChanged: agentType => {
+        for (const [id, entry] of this.runtimes) {
+          if (this.store.getSession(id)?.runtime.activeAgentType === agentType) entry.signature = "";
+        }
+      },
+      getRunningSessionsForAgent: agentType => [...this.turns].flatMap(([id, turn]) => {
+        if (turn.agentType !== agentType) return [];
+        const session = this.store.getSession(id);
+        return session ? [session.title] : [];
+      }),
+    });
+    this.unsubscribeAgentMaintenance = this.agentMaintenance.onEvent(event => this.emit(event));
   }
 
   onEvent(listener: (event: C.ServerEvent) => void): () => void {
@@ -162,6 +187,23 @@ export class RuntimeManager {
   }
 
   redact(message: string): string { return redactSecrets(message, this.knownSecrets); }
+
+  private redactThinking(text: string): string {
+    const redacted = this.redact(text);
+    // A future chunk can complete a credential. Hold its trailing prefix in memory only.
+    let withheld = 0;
+    for (const secret of this.knownSecrets) {
+      for (let length = Math.min(redacted.length, secret.length - 1); length > withheld; length--) {
+        if (redacted.endsWith(secret.slice(0, length))) {
+          withheld = length;
+          break;
+        }
+      }
+    }
+    const tokenPrefix = redacted.match(/\b(?:s(?:k-?)?|b(?:e(?:a(?:r(?:e(?:r\s*)?)?)?)?)?)$/i)?.[0];
+    withheld = Math.max(withheld, tokenPrefix?.length ?? 0);
+    return redacted.slice(0, redacted.length - withheld);
+  }
 
   private redactData<T>(data: T): T {
     if (typeof data === "string") return this.redact(data) as T;
@@ -199,10 +241,23 @@ export class RuntimeManager {
 
   health(): Promise<C.EnvironmentHealth> {
     return inspectEnvironmentHealth(this.hoaHome).then(result => ({
-      ...result, agents: result.agents.map(agent => ({
-        ...agent, version: agent.version && this.redact(agent.version),
-      })),
+      ...result, agents: this.agentMaintenance.enrichAgents(result.agents),
     }));
+  }
+
+  checkAgentUpdates(input: C.CheckAgentUpdatesInput): Promise<C.EnvironmentHealth> {
+    this.ensureAvailable();
+    return this.track(this.agentMaintenance.checkUpdates(input));
+  }
+
+  updateAgent(agentType: C.AgentType): Promise<C.AgentCliInfo> {
+    this.ensureAvailable();
+    return this.track(this.agentMaintenance.updateAgent(agentType));
+  }
+
+  installAgent(agentType: C.AgentType): Promise<C.AgentCliInfo> {
+    this.ensureAvailable();
+    return this.track(this.agentMaintenance.installAgent(agentType));
   }
 
   bootstrap(): Promise<C.BootstrapSnapshot> {
@@ -216,7 +271,7 @@ export class RuntimeManager {
       environment, groups: this.store.listGroups(), workspaces: this.store.listWorkspaces(),
       sessions: this.store.listSessions(), modelConnections: this.listModelConnections(),
       mcpServers: this.store.listMcpServers(), mcpServices: this.listMcpServices(), pendingApprovals: this.listPendingApprovals(),
-      terminals: this.terminals.listTerminals(),
+      terminals: this.terminals.listTerminals(), activeTurnCount: this.turns.size,
     };
   }
 
@@ -604,6 +659,7 @@ export class RuntimeManager {
       if (failed?.status === "rejected") throw this.safeError(failed.reason);
       const terminalPids = drained[0]?.status === "fulfilled" ? drained[0].value as number[] : [];
       const reclaimedPids = [...new Set([...agentPids, ...terminalPids].filter((pid): pid is number => pid != null))];
+      for (const session of this.store.listSessions(id)) this.clearMessageQueue(session.id);
       const workspace = this.saveWorkspace({ ...this.requireWorkspace(id), isOpen: false });
       this.emit({ type: "workspace.closed", workspaceId: id, reclaimedPids });
       return { workspace, reclaimedPids, stoppedSessionIds, stoppedTerminalIds };
@@ -752,6 +808,7 @@ export class RuntimeManager {
             nativeSessionId: null, interruptedOnRestart: false, updatedAt: now(),
           }, { ...state, inheritedContext: undefined, contextProvider: undefined });
         });
+        this.clearMessageQueue(id);
         this.emit({ type: "session.message.created", sessionId: id, message });
         this.emit({ type: "session.updated", session: updated });
         return updated;
@@ -767,11 +824,201 @@ export class RuntimeManager {
     return updated;
   }
 
+  private setActivity(
+    sessionId: string,
+    activity: Omit<C.SessionActivity, "sessionId" | "startedAt" | "updatedAt"> | null,
+    preserveStart = true,
+  ): void {
+    if (activity === null) {
+      if (!this.activities.has(sessionId)) return;
+      this.activities.delete(sessionId);
+      this.emit({ type: "session.activity", sessionId, activity: null });
+      return;
+    }
+    const timestamp = now();
+    const prev = this.activities.get(sessionId);
+    const next: C.SessionActivity = {
+      sessionId,
+      ...activity,
+      startedAt: preserveStart && prev ? prev.startedAt : timestamp,
+      updatedAt: timestamp,
+    };
+    this.activities.set(sessionId, next);
+    this.emit({ type: "session.activity", sessionId, activity: next });
+  }
+
+  private summarizeToolActivity(tool: C.ToolCallRecord): { label: string; detail?: string } {
+    const raw = tool.name || "tool";
+    let label = raw;
+    if (raw.startsWith("mcp__")) {
+      const rest = raw.slice(5);
+      const sep = rest.indexOf("__");
+      label = sep > 0 ? `正在调用 MCP · ${rest.slice(0, sep)} / ${rest.slice(sep + 2)}` : `正在调用 MCP · ${rest}`;
+    } else if (raw === "Bash" || raw === "command" || raw === "shell") {
+      label = "正在运行命令";
+    } else if (raw === "Edit" || raw === "Write" || raw === "file_change") {
+      label = "正在编辑文件";
+    } else if (raw === "Read" || raw === "Grep" || raw === "Glob") {
+      label = `正在读取/检索 (${raw})`;
+    } else {
+      label = `正在执行工具 · ${raw}`;
+    }
+    let detail: string | undefined;
+    if (tool.input && typeof tool.input === "object" && !Array.isArray(tool.input)) {
+      const obj = tool.input as Record<string, unknown>;
+      for (const k of ["command", "cmd", "file_path", "path", "pattern", "query", "binary", "action"]) {
+        if (typeof obj[k] === "string" && obj[k].trim()) {
+          const line = obj[k].replace(/\s+/g, " ").trim();
+          detail = line.length > 100 ? `${line.slice(0, 99)}…` : line;
+          break;
+        }
+      }
+    }
+    return { label, ...(detail ? { detail } : {}) };
+  }
+
   getSession(id: string): C.SessionDetailResponse {
     return {
       session: this.requireSession(id), messages: this.store.listMessages(id), mcpOverrides: this.store.listSessionMcpOverrides(id),
       mcpReport: this.store.getSessionState(id).mcpReport ?? null, approvals: this.store.listApprovals(id),
+      activity: this.activities.get(id) ?? null, queuedMessages: this.listQueuedMessages(id),
     };
+  }
+
+  private requireQueueSession(id: string): C.Session {
+    const session = this.requireSession(id);
+    const workspace = this.requireWorkspace(session.workspaceId);
+    this.ensureWorkspaceAvailable(workspace);
+    if (!workspace.isOpen) throw new ServerError(409, "WORKSPACE_CLOSED", "Open the workspace before changing the message queue");
+    if (this.deletingSessions.has(id) || this.clearingSessions.has(id)) {
+      throw new ServerError(409, "SESSION_BUSY", "The session is busy");
+    }
+    return session;
+  }
+
+  private listQueuedMessages(id: string): C.QueuedSessionMessage[] {
+    return [...(this.messageQueues.get(id) ?? [])];
+  }
+
+  private publishMessageQueue(id: string): C.QueuedSessionMessage[] {
+    const queuedMessages = this.listQueuedMessages(id);
+    this.emit({ type: "session.queue.updated", sessionId: id, queuedMessages });
+    return queuedMessages;
+  }
+
+  private clearMessageQueue(id: string): void {
+    this.cancelQueuedDrain(id);
+    if (this.messageQueues.delete(id)) this.publishMessageQueue(id);
+  }
+
+  async queueMessage(id: string, input: C.QueueMessageInput): Promise<C.QueuedSessionMessage> {
+    const session = this.requireQueueSession(id);
+    const content = this.redact(text(input.content, "Message"));
+    const queue = this.messageQueues.get(id) ?? [];
+    const wasEmpty = queue.length === 0;
+    const item = { id: randomUUID(), sessionId: id, content, createdAt: now() };
+    queue.push(item);
+    this.messageQueues.set(id, queue);
+    this.publishMessageQueue(id);
+    if (wasEmpty && (session.status === "idle" || session.status === "completed_unread")) this.scheduleQueuedDrain(id);
+    return item;
+  }
+
+  private requireQueuedItem(id: string, itemId: string): { queue: C.QueuedSessionMessage[]; index: number } {
+    this.requireQueueSession(id);
+    const queue = this.messageQueues.get(id);
+    const index = queue?.findIndex(item => item.id === itemId) ?? -1;
+    if (!queue || index === -1) missing("Queued message");
+    return { queue, index };
+  }
+
+  updateQueuedMessage(id: string, itemId: string, input: C.UpdateQueuedMessageInput): C.QueuedSessionMessage[] {
+    const { queue, index } = this.requireQueuedItem(id, itemId);
+    if (input.content !== undefined) queue[index] = { ...queue[index]!, content: this.redact(text(input.content, "Message")) };
+    if (input.direction) {
+      const other = index + (input.direction === "up" ? -1 : 1);
+      if (other >= 0 && other < queue.length) [queue[index], queue[other]] = [queue[other]!, queue[index]!];
+    }
+    return this.publishMessageQueue(id);
+  }
+
+  deleteQueuedMessage(id: string, itemId: string): C.QueuedSessionMessage[] {
+    const { queue, index } = this.requireQueuedItem(id, itemId);
+    queue.splice(index, 1);
+    return this.publishMessageQueue(id);
+  }
+
+  promoteQueuedMessage(id: string, itemId: string): Promise<C.SessionMessage> {
+    const { queue, index } = this.requireQueuedItem(id, itemId);
+    if (this.promotingSessions.has(id)) throw new ServerError(409, "SESSION_BUSY", "A queued message is already being promoted");
+    const promotion = { cancelled: false };
+    this.promotingSessions.set(id, promotion);
+    const item = queue[index]!;
+    queue.splice(index, 1);
+    this.publishMessageQueue(id);
+    return this.track((async () => {
+      let turn: Turn | undefined;
+      try {
+        if (this.turns.has(id)) await this.cancelTurn(id);
+        if (promotion.cancelled) {
+          throw new ServerError(409, "TURN_CANCELLED", "The queued message was not sent");
+        }
+        if (this.messageQueues.get(id) !== queue) {
+          throw new ServerError(409, "QUEUE_CLEARED", "The message queue was cleared during promotion");
+        }
+        const delivery = this.startMessage(id, { content: item.content });
+        turn = this.turns.get(id);
+        return await delivery;
+      } catch (error) {
+        if (!turn?.committed) this.restoreQueuedItem(id, queue, item);
+        throw error;
+      } finally {
+        this.promotingSessions.delete(id);
+        // A transport can complete the promoted turn before sendTurn resolves.
+        if (turn?.outcome === "completed") this.scheduleQueuedDrain(id);
+      }
+    })());
+  }
+
+  private restoreQueuedItem(id: string, queue: C.QueuedSessionMessage[], item: C.QueuedSessionMessage): void {
+    // Clearing a queue also discards messages that were being sent from it.
+    if (this.messageQueues.get(id) !== queue) return;
+    queue.unshift(item);
+    this.publishMessageQueue(id);
+  }
+
+  private scheduleQueuedDrain(id: string): void {
+    const queue = this.messageQueues.get(id);
+    if (this.turns.has(id) || this.promotingSessions.has(id) || this.queuedDrains.has(id) || this.shuttingDown || !queue?.length) return;
+    this.queuedDrains.set(id, setImmediate(() => {
+      this.queuedDrains.delete(id);
+      void this.drainNextQueued(id);
+    }));
+  }
+
+  private cancelQueuedDrain(id: string): void {
+    clearImmediate(this.queuedDrains.get(id));
+    this.queuedDrains.delete(id);
+  }
+
+  private async drainNextQueued(id: string): Promise<void> {
+    if (this.turns.has(id) || this.shuttingDown || this.deletingSessions.has(id) ||
+        this.clearingSessions.has(id) || this.promotingSessions.has(id)) return;
+    const session = this.store.getSession(id);
+    if (!session || session.status === "error" || this.closingWorkspaces.has(session.workspaceId) ||
+        !this.store.getWorkspace(session.workspaceId)?.isOpen) return;
+    const queue = this.messageQueues.get(id);
+    const item = queue?.shift();
+    if (!queue || !item) return;
+    this.publishMessageQueue(id);
+    let turn: Turn | undefined;
+    try {
+      const delivery = this.sendMessage(id, { content: item.content });
+      turn = this.turns.get(id);
+      await delivery;
+    } catch {
+      if (!turn?.committed) this.restoreQueuedItem(id, queue, item);
+    }
   }
 
   updateSession(id: string, input: Partial<Pick<C.Session, "title" | "hasUnread">>): C.Session {
@@ -789,7 +1036,10 @@ export class RuntimeManager {
     if (this.clearingSessions.has(id)) throw new ServerError(409, "SESSION_BUSY", "The session is being cleared");
     if (this.deletingSessions.has(id)) throw new ServerError(409, "SESSION_CLOSING", "The session is being deleted");
     this.deletingSessions.add(id);
-    return this.track(this.stopSession(id).then(() => { this.store.deleteSession(id); })
+    return this.track(this.stopSession(id).then(() => {
+      this.store.deleteSession(id);
+      this.clearMessageQueue(id);
+    })
       .finally(() => { this.deletingSessions.delete(id); }));
   }
 
@@ -1047,13 +1297,32 @@ export class RuntimeManager {
     return entry;
   }
 
+  private emitActiveTurnCount(): void {
+    this.emit({ type: "session.active_turn_count", count: this.turns.size });
+  }
+
+  private releaseTurn(id: string): void {
+    if (this.turns.delete(id)) this.emitActiveTurnCount();
+  }
+
   private checkTurn(turn: Turn): void {
     if (turn.cancelled || this.shuttingDown || this.closingWorkspaces.has(turn.workspaceId)) {
       throw new ServerError(409, "TURN_CANCELLED", "The turn was cancelled");
     }
   }
 
+  private ensureAgentReady(agentType: C.AgentType): void {
+    if (this.agentMaintenance.isUpdatingOrInstalling(agentType)) {
+      throw new ServerError(409, "AGENT_MAINTENANCE_IN_PROGRESS", "CLI maintenance is already in progress for this agent");
+    }
+  }
+
   sendMessage(id: string, input: C.SendMessageInput): Promise<C.SessionMessage> {
+    if (this.promotingSessions.has(id)) throw new ServerError(409, "SESSION_BUSY", "A queued message is being promoted");
+    return this.startMessage(id, input);
+  }
+
+  private startMessage(id: string, input: C.SendMessageInput): Promise<C.SessionMessage> {
     const session = this.requireSession(id);
     const workspace = this.requireWorkspace(session.workspaceId);
     this.ensureWorkspaceAvailable(workspace);
@@ -1062,9 +1331,12 @@ export class RuntimeManager {
       throw new ServerError(409, "SESSION_BUSY", "The session is busy");
     }
     text(input.content, "Message");
-    const turn: Turn = { workspaceId: workspace.id, started: false, cancelled: false };
+    const agentType = session.pendingConfig?.agentType ?? session.agentType;
+    this.ensureAgentReady(agentType);
+    const turn: Turn = { workspaceId: workspace.id, agentType, started: false, cancelled: false };
     this.turns.set(id, turn);
     turn.delivery = Promise.resolve().then(() => this.deliverMessage(id, workspace, input, turn));
+    this.emitActiveTurnCount();
     return this.track(turn.delivery);
   }
 
@@ -1080,6 +1352,8 @@ export class RuntimeManager {
 
       const state = this.store.getSessionState(id);
       const config = sessionConfig(session, state);
+      this.ensureAgentReady(config.agentType);
+      turn.agentType = config.agentType;
       const target = provider(config.modelConnectionId === null ? null : this.compatibleModel(config.agentType, config.modelConnectionId));
       const changed = this.providerChange(session, state, target);
       const confirmed = !!session.pendingConfig?.providerChangeConfirmed && isDeepStrictEqual(state.pendingProvider, target);
@@ -1087,19 +1361,35 @@ export class RuntimeManager {
       if (changed && !confirmed && this.store.hasMessages(id)) this.providerConflict(pending);
       if (session.pendingConfig || changed) session = this.applyConfig(session, state, config, pending, target);
       const plan = this.planLaunch(session, this.requireWorkspace(session.workspaceId), allowProject);
-      await Promise.all(plan.servers.filter(server => {
+      const autoStartServers = plan.servers.filter(server => {
         const { status } = this.mcpServices.getRuntime(server.id);
         return server.serviceConfig?.autoStart === true && (status === "stopped" || status === "starting");
-      }).map(async server => {
+      });
+      if (autoStartServers.length > 0) {
+        this.setActivity(id, {
+          phase: "starting_mcp",
+          label: `正在启动本地 MCP 服务 (${autoStartServers.map(s => s.name).join("、")})`,
+        }, false);
+      }
+      await Promise.all(autoStartServers.map(async server => {
         const runtime = await this.startMcpService(server.id);
         if (runtime.status !== "running") {
           throw new ServerError(502, "MCP_SERVICE_START_FAILED", runtime.lastError ?? `MCP service "${server.name}" did not start`);
         }
       }));
       this.checkTurn(turn);
+      const existingRuntime = this.runtimes.get(id);
+      if (!existingRuntime || existingRuntime.signature !== plan.signature || !existingRuntime.transport.getPid()) {
+        this.setActivity(id, {
+          phase: "launching_agent",
+          label: `正在启动 ${session.agentType === "codex" ? "Codex" : "Claude Code"} 进程…`,
+          detail: plan.model.modelId,
+        });
+      }
       entry = await this.ensureRuntime(session, plan, turn);
       this.checkTurn(turn);
 
+      this.setActivity(id, { phase: "verifying_mcp", label: "正在核验工作区 MCP 白名单…" });
       const latestProject = this.projectReport(session, workspace, names, true);
       const report = await this.runtimeReport(latestProject, entry);
       this.checkTurn(turn);
@@ -1133,14 +1423,23 @@ export class RuntimeManager {
           updatedAt: timestamp,
         }, { ...currentState, contextProvider: provider(plan.model)! });
       });
+      turn.committed = true;
       this.emit({ type: "session.message.created", sessionId: id, message: user });
       this.emit({ type: "session.message.created", sessionId: id, message: assistant });
       this.emit({ type: "session.updated", session: running });
+      this.setActivity(id, {
+        messageId: assistant.id,
+        phase: "thinking",
+        label: "正在思考…",
+      });
       this.checkTurn(turn);
       await entry.transport.sendTurn(input.content, session.reasoningEffort);
       return user;
     } catch (error) {
-      if (turn.cancelled) throw this.safeError(error);
+      if (turn.cancelled) {
+        this.setActivity(id, null);
+        throw this.safeError(error);
+      }
       const failedEntry = entry ?? turn.launch;
       let rejection = this.safeError(error);
       const report = failedEntry?.report;
@@ -1148,6 +1447,7 @@ export class RuntimeManager {
         try { this.checkRuntimeMcp(report, allowProject); } catch (cause) { rejection = this.safeError(cause); }
       }
       if (turn.message) this.finishTurn(id, turn, "error", rejection.message);
+      else this.setActivity(id, null);
       // Failed verification or startup must not leave an agent with untrusted MCPs running.
       if (failedEntry && this.runtimes.get(id) === failedEntry) await this.stopRuntime(id).catch(() => {});
       if (!turn.message && rejection.status === 502) {
@@ -1157,7 +1457,10 @@ export class RuntimeManager {
       throw rejection;
     } finally {
       turn.deliverySettled = true;
-      if (!turn.cancelled && (!turn.started || turn.finished) && this.turns.get(id) === turn) this.turns.delete(id);
+      if (!turn.cancelled && (!turn.started || turn.outcome) && this.turns.get(id) === turn) {
+        this.releaseTurn(id);
+        if (turn.outcome === "completed") this.scheduleQueuedDrain(id);
+      }
     }
   }
 
@@ -1174,11 +1477,12 @@ export class RuntimeManager {
     if (event.type === "exit") {
       if (turn?.message) this.finishTurn(id, turn, turn.cancelled ? "interrupted" : "error",
         turn.error ?? `Agent exited (${event.signal ?? event.exitCode ?? "unknown"})`);
+      else this.setActivity(id, null);
       this.markRuntimeStopped(id, entry);
       return;
     }
     if (event.type === "error" && turn && !event.willRetry) turn.error = this.redact(event.message);
-    if (!turn?.message || turn.finished) return;
+    if (!turn?.message || turn.outcome) return;
     switch (event.type) {
       case "session":
         this.saveSession({ ...session, nativeSessionId: event.nativeSessionId });
@@ -1187,19 +1491,99 @@ export class RuntimeManager {
         const delta = this.redact(event.delta);
         turn.message = this.store.saveMessage({ ...turn.message, content: this.redact(turn.message.content + delta), updatedAt: now() });
         this.emit({ type: "session.message.delta", sessionId: id, messageId: turn.message.id, delta });
+        this.setActivity(id, { messageId: turn.message.id, phase: "responding", label: "正在生成回复…" });
+        break;
+      }
+      case "thinking_delta": {
+        turn.rawThinking = (turn.rawThinking ?? "") + event.delta;
+        const thinking = this.redactThinking(turn.rawThinking);
+        if (thinking === (turn.message.thinking ?? "")) break;
+        const previous = turn.message.thinking ?? "";
+        const offset = thinking.startsWith(previous) ? previous.length : 0;
+        turn.message = this.store.saveMessage({ ...turn.message, thinking, updatedAt: now() });
+        this.emit({
+          type: "session.message.thinking_delta", sessionId: id, messageId: turn.message.id,
+          offset, delta: thinking.slice(offset),
+        });
+        const lastLine = thinking.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1);
+        this.setActivity(id, {
+          messageId: turn.message.id,
+          phase: "thinking",
+          label: "正在思考…",
+          ...(lastLine ? { detail: lastLine.length > 100 ? `${lastLine.slice(0, 99)}…` : lastLine } : {}),
+        });
+        break;
+      }
+      case "status": {
+        const rawStatus = event.status.toLowerCase();
+        if (rawStatus.includes("compact")) {
+          this.setActivity(id, {
+            messageId: turn.message.id,
+            phase: "compacting",
+            label: "正在压缩上下文…",
+            ...(event.detail ? { detail: this.redact(event.detail) } : {}),
+          });
+        } else if (rawStatus === "thinking" || rawStatus === "idle") {
+          const activeTool = [...turn.message.toolCalls].reverse().find(t => t.status === "running" || t.status === "approved");
+          if (activeTool) {
+            this.setActivity(id, { messageId: turn.message.id, phase: "running_tool", ...this.summarizeToolActivity(activeTool) });
+          } else {
+            this.setActivity(id, {
+              messageId: turn.message.id,
+              phase: "thinking",
+              label: "正在思考…",
+              ...(event.detail ? { detail: this.redact(event.detail) } : {}),
+            });
+          }
+        } else if (event.detail) {
+          this.setActivity(id, {
+            messageId: turn.message.id,
+            phase: "running_tool",
+            label: "正在执行…",
+            detail: this.redact(event.detail),
+          });
+        }
         break;
       }
       case "tool_call": {
         const { name, input, output } = event.toolCall;
+        const ts = now();
+        const existing = turn.message.toolCalls.find(item => item.id === event.toolCall.id);
+        const terminal = event.toolCall.status === "completed" || event.toolCall.status === "error" ||
+          event.toolCall.status === "denied" || event.toolCall.status === "interrupted";
         this.updateTool(id, turn, {
-          ...event.toolCall, name: this.redact(name), input: this.redactData(input),
+          ...event.toolCall,
+          name: this.redact(name),
+          input: this.redactData(input),
+          startedAt: event.toolCall.startedAt ?? existing?.startedAt ?? ts,
+          ...(terminal ? { completedAt: event.toolCall.completedAt ?? existing?.completedAt ?? ts } : {}),
           ...(output === undefined ? {} : { output: this.redact(output) }),
         });
+        const activeTool = [...turn.message.toolCalls].reverse().find(t => t.status === "running" || t.status === "approved");
+        if (activeTool) {
+          const summary = this.summarizeToolActivity(activeTool);
+          this.setActivity(id, { messageId: turn.message.id, phase: "running_tool", ...summary });
+        } else if (turn.message.toolCalls.some(t => t.status === "pending")) {
+          this.setActivity(id, { messageId: turn.message.id, phase: "waiting_approval", label: "等待审批确认…" });
+        } else {
+          this.setActivity(id, { messageId: turn.message.id, phase: "thinking", label: "正在分析工具结果…" });
+        }
         break;
       }
       case "tool_output_delta": {
         const tool = turn.message.toolCalls.find(item => item.id === event.toolCallId);
-        if (tool) this.updateTool(id, turn, { ...tool, output: this.redact((tool.output ?? "") + event.delta) });
+        if (tool) {
+          const nextOutput = this.redact((tool.output ?? "") + event.delta);
+          this.updateTool(id, turn, { ...tool, output: nextOutput });
+          const tail = nextOutput.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1);
+          const summary = this.summarizeToolActivity(tool);
+          this.setActivity(id, {
+            messageId: turn.message.id,
+            phase: "running_tool",
+            label: summary.label,
+            detail: tail ? (tail.length > 100 ? `${tail.slice(0, 99)}…` : tail) : summary.detail,
+          });
+        }
         break;
       }
       case "token_usage": {
@@ -1213,7 +1597,15 @@ export class RuntimeManager {
         break;
       }
       case "approval_request":
-        if (!turn.cancelled) this.createApproval(session, entry, event);
+        if (!turn.cancelled) {
+          this.createApproval(session, entry, event);
+          this.setActivity(id, {
+            messageId: turn.message.id,
+            phase: "waiting_approval",
+            label: `等待确认 · ${this.redact(event.toolName)}`,
+            detail: this.redact(event.summary),
+          });
+        }
         break;
       case "approval_cancelled":
         for (const [approvalId, nativeId] of entry.nativeApprovals) {
@@ -1242,11 +1634,13 @@ export class RuntimeManager {
   }
 
   private finishTurn(id: string, turn: Turn, outcome: TurnStatus, error?: string): void {
-    if (this.turns.get(id) !== turn || !turn.message || turn.finished) return;
+    if (this.turns.get(id) !== turn || !turn.message || turn.outcome) return;
     const session = this.requireSession(id);
     const timestamp = now();
     const message: C.SessionMessage = {
-      ...turn.message, status: outcome, toolCalls: interruptTools(turn.message), updatedAt: timestamp,
+      ...turn.message,
+      ...(outcome === "completed" && turn.rawThinking !== undefined ? { thinking: this.redact(turn.rawThinking) } : {}),
+      status: outcome, toolCalls: interruptTools(turn.message), updatedAt: timestamp,
     };
     const resetNative = outcome === "interrupted" || (outcome === "error" &&
       message.toolCalls.some((tool, index) => tool !== turn.message?.toolCalls[index]));
@@ -1260,8 +1654,8 @@ export class RuntimeManager {
       this.store.saveSession(updated);
       return this.saveExpiredApprovals(id, !turn.cancelled);
     });
-    turn.finished = true;
-    if (!turn.cancelled && turn.deliverySettled) this.turns.delete(id);
+    turn.outcome = outcome;
+    if (!turn.cancelled && turn.deliverySettled) this.releaseTurn(id);
     if (resetNative) {
       const entry = this.runtimes.get(id);
       if (entry) entry.signature = "";
@@ -1272,6 +1666,8 @@ export class RuntimeManager {
     }
     this.emit({ type: "session.message.completed", sessionId: id, message });
     this.emit({ type: "session.updated", session: updated });
+    this.setActivity(id, null);
+    if (outcome === "completed" && !turn.cancelled) this.scheduleQueuedDrain(id);
   }
 
   private createApproval(
@@ -1321,6 +1717,15 @@ export class RuntimeManager {
     const session = this.requireSession(id);
     if (session.status === "waiting_approval" && !this.store.listApprovals(id).some(approval => approval.status === "pending")) {
       this.saveSession({ ...session, status: "running" });
+      const turn = this.turns.get(id);
+      if (turn?.message && !turn.outcome) {
+        const activeTool = [...turn.message.toolCalls].reverse().find(t => t.status === "running" || t.status === "approved");
+        if (activeTool) {
+          this.setActivity(id, { messageId: turn.message.id, phase: "running_tool", ...this.summarizeToolActivity(activeTool) });
+        } else {
+          this.setActivity(id, { messageId: turn.message.id, phase: "thinking", label: "正在继续执行…" });
+        }
+      }
     }
   }
 
@@ -1339,7 +1744,7 @@ export class RuntimeManager {
     const turn = this.turns.get(approval.sessionId);
     if (approval.status !== "pending" || !entry || native === undefined || entry.generation !== approval.processGeneration ||
         this.requireSession(approval.sessionId).runtime.processGeneration !== approval.processGeneration ||
-        entry.stopping || !turn?.message || turn.cancelled || turn.finished || this.closingWorkspaces.has(approval.workspaceId)) throw stale();
+        entry.stopping || !turn?.message || turn.cancelled || turn.outcome || this.closingWorkspaces.has(approval.workspaceId)) throw stale();
     if (!approval.availableDecisions.includes(input.decision)) invalid("This approval does not offer the requested decision");
     try {
       await entry.transport.resolveApproval(native, input.decision, input.reason === undefined ? undefined : this.redact(input.reason));
@@ -1362,10 +1767,13 @@ export class RuntimeManager {
   cancelSession(id: string): Promise<void> {
     this.ensureAvailable();
     this.requireSession(id);
+    const promotion = this.promotingSessions.get(id);
+    if (promotion) promotion.cancelled = true;
     return this.track(this.cancelTurn(id));
   }
 
   private cancelTurn(id: string): Promise<void> {
+    this.cancelQueuedDrain(id);
     const turn = this.turns.get(id);
     if (!turn) {
       this.expireApprovals(id);
@@ -1382,7 +1790,7 @@ export class RuntimeManager {
         await turn.delivery?.catch(() => {});
       } finally {
         if (this.store.getMessage(turn.message?.id ?? "")?.status === "streaming") this.finishTurn(id, turn, "interrupted");
-        if (this.turns.get(id) === turn) this.turns.delete(id);
+        if (this.turns.get(id) === turn) this.releaseTurn(id);
       }
     })();
     return turn.cancelTask;
@@ -1443,6 +1851,7 @@ export class RuntimeManager {
       }
       this.unsubscribeTerminals();
       this.unsubscribeMcpServices();
+      this.unsubscribeAgentMaintenance();
       this.listeners.clear();
       this.store.close();
       const failure = stopped.find(result => result.status === "rejected");

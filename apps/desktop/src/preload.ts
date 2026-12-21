@@ -14,6 +14,10 @@ const bridge: DesktopBridgeApi = {
   pickFolder: (defaultPath) => invoke("pickFolder", defaultPath),
   toLocalBackendPath: (request) => invoke("toLocalBackendPath", request),
   getLocalEnvironmentBootstraps: () => ipcRenderer.sendSync("hoa:getLocalEnvironmentBootstraps"),
+  setNotificationBadge: (request) => invoke("setNotificationBadge", request),
+  focusWindow: () => invoke("focusWindow"),
+  requestWindowClose: () => invoke("requestWindowClose"),
+  setActiveRunningCount: (count) => invoke("setActiveRunningCount", count),
 };
 
 contextBridge.exposeInMainWorld("hoaDesktop", {

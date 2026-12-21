@@ -37,6 +37,7 @@ export type NativeRequestId = string | number;
 export type NormalizedAgentEvent =
   | { type: "session"; nativeSessionId: string }
   | { type: "text_delta"; delta: string; itemId?: string; streamed: boolean }
+  | { type: "thinking_delta"; delta: string; itemId?: string }
   | { type: "tool_call"; toolCall: ToolCallRecord }
   | { type: "tool_output_delta"; toolCallId: string; delta: string }
   | {
@@ -52,7 +53,7 @@ export type NormalizedAgentEvent =
   | { type: "token_usage"; usage: TokenUsageSummary }
   | { type: "mcp_status"; server: DiscoveredMcpServer }
   | { type: "mcp_report"; report: McpVerificationReport }
-  | { type: "status"; status: string }
+  | { type: "status"; status: string; detail?: string }
   | { type: "turn_completed"; status: "completed" | "interrupted" | "error"; error?: string }
   | { type: "error"; message: string; willRetry?: boolean }
   | { type: "stderr"; message: string }

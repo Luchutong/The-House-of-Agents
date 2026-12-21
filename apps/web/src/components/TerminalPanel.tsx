@@ -1,14 +1,47 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { Plus, TerminalSquare, X } from "lucide-react";
+import { Plus, Quote, TerminalSquare, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { cn } from "../lib/cn";
 import { useWorkbench } from "../state";
 import { Button } from "./ui/primitives";
 
+const activeTerminals = new Map<string, Terminal>();
+const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))/g;
+
+export function readTerminalExcerpt(terminalId: string, maxLines = 40): { text: string; fromSelection: boolean } {
+  const term = activeTerminals.get(terminalId);
+  const selected = term?.getSelection().trim();
+  if (selected) return { text: selected, fromSelection: true };
+
+  if (term) {
+    const buf = term.buffer.active;
+    const collected: string[] = [];
+    for (let i = buf.length - 1; i >= 0 && collected.length < maxLines; i -= 1) {
+      const line = buf.getLine(i)?.translateToString(true) ?? "";
+      if (collected.length === 0 && !line.trim()) continue;
+      collected.push(line);
+    }
+    const text = collected.reverse().join("\n").trim();
+    if (text) return { text, fromSelection: false };
+  }
+
+  const raw = api.getTerminalTranscript(terminalId).replace(ANSI_ESCAPE_RE, "").replace(/\r/g, "");
+  const lines = raw.split("\n").filter((line, idx, arr) => idx < arr.length - 1 || line.trim().length > 0);
+  return { text: lines.slice(-maxLines).join("\n").trim(), fromSelection: false };
+}
+
+export function formatTerminalContextSnippet(title: string, cwd: string | undefined, excerpt: string): string {
+  const header = cwd ? `${title} · ${cwd}` : title;
+  return `\n\`\`\`terminal (${header})\n${excerpt}\n\`\`\`\n`;
+}
+
 export function TerminalViewport({ terminalId, theme }: { terminalId: string; theme: "dark" | "light" }) {
+  const { appearance } = useWorkbench();
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -16,9 +49,11 @@ export function TerminalViewport({ terminalId, theme }: { terminalId: string; th
     const isDark = theme === "dark";
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12.5,
+      fontSize: appearance.fontSizeCode,
       lineHeight: 1.35,
-      fontFamily: 'ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace',
+      fontFamily:
+        appearance.fontFamilyMono.trim() ||
+        'ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace',
       theme: isDark
         ? {
             background: "#0a0a0a",
@@ -36,6 +71,9 @@ export function TerminalViewport({ terminalId, theme }: { terminalId: string; th
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    termRef.current = term;
+    fitRef.current = fit;
+    activeTerminals.set(terminalId, term);
 
     const syncSize = () => {
       try {
@@ -62,9 +100,31 @@ export function TerminalViewport({ terminalId, theme }: { terminalId: string; th
       observer.disconnect();
       dataDisposable.dispose();
       unsubscribe();
+      if (activeTerminals.get(terminalId) === term) activeTerminals.delete(terminalId);
       term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
     };
   }, [terminalId, theme]);
+
+  // Live-update xterm typography when user adjusts Appearance settings
+  useEffect(() => {
+    const term = termRef.current;
+    const fit = fitRef.current;
+    if (!term || !fit) return;
+    term.options.fontSize = appearance.fontSizeCode;
+    term.options.fontFamily =
+      appearance.fontFamilyMono.trim() ||
+      'ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace';
+    try {
+      fit.fit();
+      if (term.cols > 0 && term.rows > 0) {
+        api.send({ type: "terminal.resize", terminalId, cols: term.cols, rows: term.rows });
+      }
+    } catch {
+      // ignore layout race
+    }
+  }, [appearance.fontSizeCode, appearance.fontFamilyMono, terminalId]);
 
   return <div ref={hostRef} className="h-full w-full px-2 py-1.5" />;
 }
@@ -76,7 +136,7 @@ export function TerminalPanel({
   onClose: () => void;
   theme: "dark" | "light";
 }) {
-  const { data, workspace, refresh, report } = useWorkbench();
+  const { data, workspace, insertIntoComposer, refresh, report } = useWorkbench();
   const [height, setHeight] = useState(250);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
 
@@ -120,6 +180,18 @@ export function TerminalPanel({
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  };
+
+  const currentTerminal = terminals.find(t => t.id === currentId);
+
+  const handleQuoteOutput = () => {
+    if (!currentTerminal) return;
+    const { text } = readTerminalExcerpt(currentTerminal.id, 40);
+    if (!text) {
+      report("当前终端暂无可引用的输出内容");
+      return;
+    }
+    insertIntoComposer(formatTerminalContextSnippet(currentTerminal.title, currentTerminal.cwd, text));
   };
 
   return (
@@ -171,9 +243,22 @@ export function TerminalPanel({
             </Button>
           )}
         </div>
-        <Button variant="ghost-muted" size="icon-xs" onClick={onClose} title="隐藏终端面板">
-          <X className="h-3.5 w-3.5" />
-        </Button>
+        <div className="flex items-center gap-1">
+          {currentTerminal && (
+            <Button
+              variant="ghost-muted"
+              size="xs"
+              onClick={handleQuoteOutput}
+              title="引用终端选中内容（或最近 40 行输出）到对话输入框"
+            >
+              <Quote className="h-3 w-3" />
+              <span>引用到对话</span>
+            </Button>
+          )}
+          <Button variant="ghost-muted" size="icon-xs" onClick={onClose} title="隐藏终端面板">
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
 
       {/* Viewport */}

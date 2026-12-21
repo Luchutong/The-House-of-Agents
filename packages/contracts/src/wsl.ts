@@ -30,6 +30,11 @@ export interface WslPathTranslationRequest {
   path: string;
 }
 
+export interface DesktopNotificationBadgeRequest {
+  count: number;
+  dataUrl: string | null;
+}
+
 export interface DesktopBridgeApi {
   getWslState(): Promise<WslState>;
   setWslBackendEnabled(enabled: boolean): Promise<WslState>;
@@ -38,4 +43,8 @@ export interface DesktopBridgeApi {
   pickFolder(defaultPath?: string): Promise<string | null>;
   toLocalBackendPath(req: WslPathTranslationRequest): Promise<string | null>;
   getLocalEnvironmentBootstraps(): LocalEnvironmentBootstrap[];
+  setNotificationBadge?(req: DesktopNotificationBadgeRequest): Promise<void>;
+  focusWindow?(): Promise<void>;
+  requestWindowClose?(): Promise<void>;
+  setActiveRunningCount?(count: number): Promise<void>;
 }

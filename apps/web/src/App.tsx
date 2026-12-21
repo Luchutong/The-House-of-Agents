@@ -11,6 +11,7 @@ import type {
 } from "@hoa/contracts";
 import { api } from "./api/client";
 import { ApprovalDrawer } from "./components/ApprovalDrawer";
+import { CommandPalette } from "./components/CommandPalette";
 import { ConversationPane } from "./components/ConversationPane";
 import { CreateWorkspaceModal } from "./components/CreateWorkspaceModal";
 import { RightPanel } from "./components/RightPanel";
@@ -19,6 +20,25 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { ContextMenuHost, type ContextMenuEntry, type ContextMenuState } from "./components/ui/ContextMenu";
 import { Button, ModalShell } from "./components/ui/primitives";
+import {
+  applyAppearanceToDocument,
+  loadAppearanceSettings,
+  resolveAppearanceMode,
+  saveAppearanceSettings,
+  type AppearanceSettings,
+} from "./config/appearance";
+import { loadDraftPersistence, loadPersistedDrafts, saveDraftPersistence, savePersistedDrafts } from "./lib/draftStash";
+import {
+  hasDesktopNotifications,
+  hasNotificationSound,
+  loadNotificationMode,
+  playNotificationCue,
+  saveNotificationMode,
+  showSessionDesktopNotification,
+  unlockNotificationAudio,
+  updateNotificationBadge,
+  type NotificationMode,
+} from "./lib/notifications";
 import {
   applyDetail,
   applyEvent,
@@ -68,17 +88,33 @@ export function App() {
   // Layout chrome state
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
+  const [rightMaximized, setRightMaximized] = useState(false);
   const [rightTab, setRightTab] = useState<RightTab>("files");
+  const [rightTabNonce, setRightTabNonce] = useState(0);
+  const [rightActiveSurfaceId, setRightActiveSurfaceId] = useState<string | null>("files");
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [settingsState, setSettingsState] = useState<{ open: boolean; tab: SettingsTab }>({
     open: false,
     tab: "models",
   });
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const saved = localStorage.getItem("hoa-theme");
-    return saved === "light" ? "light" : "dark";
-  });
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearanceSettings());
+  const [theme, setTheme] = useState<"dark" | "light">(() => resolveAppearanceMode(loadAppearanceSettings().mode));
+  const [notificationMode, setNotificationMode] = useState<NotificationMode>(() => loadNotificationMode());
+
+  const updateAppearance = useCallback((patch: Partial<AppearanceSettings>) => {
+    setAppearance(prev => {
+      const next = { ...prev, ...patch };
+      saveAppearanceSettings(next);
+      return next;
+    });
+  }, []);
+
+  const updateNotificationMode = useCallback((mode: NotificationMode) => {
+    setNotificationMode(mode);
+    saveNotificationMode(mode);
+  }, []);
 
   // Concurrent Side Chat (/btw) state
   const [sideChatSessionId, setSideChatSessionId] = useState<string | null>(null);
@@ -99,7 +135,14 @@ export function App() {
     resolve: (ok: boolean) => void;
   } | null>(null);
 
-  const draftsRef = useRef(new Map<string, string>());
+  const [persistDrafts, setPersistDrafts] = useState(loadDraftPersistence);
+  const [drafts] = useState(() => persistDrafts ? loadPersistedDrafts() : new Map<string, string>());
+  const persistDraftsRef = useRef(persistDrafts);
+  const [draftRevisions] = useState(() => new Map<string, number>());
+  const bootstrapEventsRef = useRef<ServerEvent[] | null>(null);
+  const detailRequestRef = useRef(0);
+  const sideDetailRequestRef = useRef(0);
+  const draftSaveTimerRef = useRef<number | undefined>(undefined);
   const bufferedEventsRef = useRef<ServerEvent[]>([]);
   const detailSessionIdRef = useRef<string | undefined>(undefined);
   const detailLoadingRef = useRef(false);
@@ -110,19 +153,91 @@ export function App() {
   const composerInserterRef = useRef<((snippet: string) => void) | null>(null);
   const dataRef = useRef(data);
   dataRef.current = data;
+  const notificationModeRef = useRef(notificationMode);
+  notificationModeRef.current = notificationMode;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+
+  const setSessionDraft = useCallback((sessionId: string, value: string) => {
+    draftRevisions.set(sessionId, (draftRevisions.get(sessionId) ?? 0) + 1);
+    if (value) drafts.set(sessionId, value);
+    else drafts.delete(sessionId);
+    if (!persistDraftsRef.current) return;
+    window.clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = undefined;
+      savePersistedDrafts(drafts);
+    }, 250);
+  }, [drafts, draftRevisions]);
+
+  const updateDraftPersistence = useCallback((enabled: boolean) => {
+    if (!saveDraftPersistence(enabled)) {
+      setError("无法保存草稿设置");
+      return;
+    }
+    persistDraftsRef.current = enabled;
+    setPersistDrafts(enabled);
+    window.clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = undefined;
+    if (enabled) savePersistedDrafts(drafts);
+  }, [drafts]);
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("hoa-theme", theme);
-  }, [theme]);
+    const flush = () => {
+      if (!persistDraftsRef.current || draftSaveTimerRef.current === undefined) return;
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = undefined;
+      savePersistedDrafts(drafts);
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [drafts]);
+
+  // Unlock Web Audio on first user interaction for background notification cues
+  useEffect(() => {
+    const unlock = () => unlockNotificationAudio();
+    window.addEventListener("pointerdown", unlock, { once: true, passive: true });
+    window.addEventListener("keydown", unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+
+    };
+  }, []);
+
+  // Sync taskbar/favicon notification badge and Electron active-running quit guard
+  useEffect(() => {
+    const unreadSessions = data.sessions.filter(s => s.hasUnread && !s.isSideChat).length;
+    const pendingApprovals = data.pendingApprovals.length;
+    updateNotificationBadge(hasDesktopNotifications(notificationMode) ? unreadSessions + pendingApprovals : 0);
+    const runningCount = data.activeTurnCount ??
+      data.sessions.filter(s => s.status === "running" || s.status === "waiting_approval").length;
+    void window.hoaDesktop?.setActiveRunningCount?.(runningCount).catch(() => undefined);
+  }, [data.sessions, data.pendingApprovals, data.activeTurnCount, notificationMode]);
+
+  useEffect(() => {
+    setTheme(applyAppearanceToDocument(appearance));
+    if (appearance.mode !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSystemChange = () => setTheme(applyAppearanceToDocument(appearance));
+    mq.addEventListener("change", onSystemChange);
+    return () => mq.removeEventListener("change", onSystemChange);
+  }, [appearance]);
 
   const report = useCallback((err: unknown) => {
     setError(err instanceof Error ? err.message : String(err));
   }, []);
 
   const refresh = useCallback(async () => {
+    const events: ServerEvent[] = [];
+    bootstrapEventsRef.current = events;
     try {
-      const snap = await api.bootstrap();
+      const snapshot = await api.bootstrap();
+      if (bootstrapEventsRef.current !== events) return;
+      const snap = events.reduce(applyEvent, snapshot);
       setData(snap);
       setSelection(prev => {
         if (prev && snap.workspaces.some(w => w.id === prev.workspaceId)) {
@@ -140,12 +255,15 @@ export function App() {
         return { workspaceId: firstWs.id, sessionId: firstSess?.id };
       });
     } catch (err) {
-      report(err);
+      if (bootstrapEventsRef.current === events) report(err);
+    } finally {
+      if (bootstrapEventsRef.current === events) bootstrapEventsRef.current = null;
     }
   }, [report]);
 
   const loadSessionDetail = useCallback(
     (sessionId: string | undefined) => {
+      const request = ++detailRequestRef.current;
       detailSessionIdRef.current = sessionId;
       bufferedEventsRef.current = [];
       if (!sessionId) {
@@ -157,7 +275,7 @@ export function App() {
       void api
         .getSession(sessionId)
         .then(res => {
-          if (detailSessionIdRef.current !== sessionId) return;
+          if (detailRequestRef.current !== request) return;
           detailLoadingRef.current = false;
           const queued = bufferedEventsRef.current;
           bufferedEventsRef.current = [];
@@ -167,10 +285,9 @@ export function App() {
           }
         })
         .catch(err => {
-          if (detailSessionIdRef.current === sessionId) {
-            detailLoadingRef.current = false;
-            bufferedEventsRef.current = [];
-          }
+          if (detailRequestRef.current !== request) return;
+          detailLoadingRef.current = false;
+          bufferedEventsRef.current = [];
           report(err);
         });
     },
@@ -179,6 +296,7 @@ export function App() {
 
   const loadSideChatDetail = useCallback(
     (sessionId: string | null) => {
+      const request = ++sideDetailRequestRef.current;
       sideDetailSessionIdRef.current = sessionId;
       sideBufferedEventsRef.current = [];
       if (!sessionId) {
@@ -190,17 +308,16 @@ export function App() {
       void api
         .getSession(sessionId)
         .then(res => {
-          if (sideDetailSessionIdRef.current !== sessionId) return;
+          if (sideDetailRequestRef.current !== request) return;
           sideDetailLoadingRef.current = false;
           const queued = sideBufferedEventsRef.current;
           sideBufferedEventsRef.current = [];
           setSideChatDetail(reconcileDetail(res, queued));
         })
         .catch(err => {
-          if (sideDetailSessionIdRef.current === sessionId) {
-            sideDetailLoadingRef.current = false;
-            sideBufferedEventsRef.current = [];
-          }
+          if (sideDetailRequestRef.current !== request) return;
+          sideDetailLoadingRef.current = false;
+          sideBufferedEventsRef.current = [];
           report(err);
         });
     },
@@ -238,6 +355,47 @@ export function App() {
     void refresh();
     const disconnect = api.connect(
       event => {
+        const mode = notificationModeRef.current;
+        if (mode !== "off") {
+          const isUnfocused = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
+          if (event.type === "session.message.completed" &&
+              (event.message.status === "completed" || event.message.status === "error")) {
+            const finishedSession = dataRef.current.sessions.find(s => s.id === event.sessionId);
+            const active = selectionRef.current?.sessionId === event.sessionId ||
+              sideDetailSessionIdRef.current === event.sessionId;
+            if (finishedSession && (isUnfocused || !active)) {
+              const { id: sessionId, workspaceId, title } = finishedSession;
+              const wsName = dataRef.current.workspaces.find(w => w.id === workspaceId)?.name ?? "工作区";
+              const isError = event.message.status === "error";
+              if (hasNotificationSound(mode)) playNotificationCue(isError ? "attention" : "completion");
+              if (hasDesktopNotifications(mode)) {
+                showSessionDesktopNotification({
+                  title: isError ? `会话运行出错 · ${wsName}` : `会话已完成 · ${wsName}`,
+                  body: title,
+                  workspaceId,
+                  sessionId,
+                  onClick: () => setSelection({ workspaceId, sessionId }),
+                });
+              }
+            }
+          } else if (event.type === "approval.created") {
+            const isActiveSession = selectionRef.current?.sessionId === event.approval.sessionId;
+            if (isUnfocused || !isActiveSession) {
+              if (hasNotificationSound(mode)) playNotificationCue("attention");
+              if (hasDesktopNotifications(mode)) {
+                showSessionDesktopNotification({
+                  title: `等待人工审批 · ${event.approval.workspaceName}`,
+                  body: `${event.approval.sessionTitle}：${event.approval.toolName}`,
+                  workspaceId: event.approval.workspaceId,
+                  sessionId: event.approval.sessionId,
+                  onClick: () =>
+                    setSelection({ workspaceId: event.approval.workspaceId, sessionId: event.approval.sessionId }),
+                });
+              }
+            }
+          }
+        }
+        bootstrapEventsRef.current?.push(event);
         setData(prev => applyEvent(prev, event));
         if (detailSessionIdRef.current) {
           if (detailLoadingRef.current) bufferedEventsRef.current.push(event);
@@ -248,10 +406,17 @@ export function App() {
           setSideChatDetail(prev => (prev ? applyDetail(prev, event) : prev));
         }
       },
-      isOnline => setOnline(isOnline),
+      isOnline => {
+        setOnline(isOnline);
+        if (isOnline) {
+          void refresh();
+          loadSessionDetail(selectionRef.current?.sessionId);
+          loadSideChatDetail(sideDetailSessionIdRef.current);
+        }
+      },
     );
     return disconnect;
-  }, [refresh, backendEpoch]);
+  }, [refresh, backendEpoch, loadSessionDetail, loadSideChatDetail]);
 
   useEffect(() => {
     loadSessionDetail(selection?.sessionId);
@@ -283,35 +448,45 @@ export function App() {
   const openRightPanel = useCallback((tab?: RightTab) => {
     if (tab === "terminal") setTerminalOpen(false);
     setRightOpen(true);
-    if (tab) setRightTab(tab);
+    if (tab) {
+      setRightTab(tab);
+      setRightActiveSurfaceId(tab);
+      setRightTabNonce(n => n + 1);
+    }
   }, []);
 
-  // Global keyboard shortcuts (Ctrl+K Settings, Ctrl+` Right-Panel Terminal, Ctrl+B Sidebar)
+  // Global keyboard shortcuts (Ctrl+K Command Palette, Ctrl+, Settings, Ctrl+` Terminal, Ctrl+B Sidebar)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key.toLowerCase() === "k") {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key.toLowerCase() === "q" && !e.shiftKey && window.hoaDesktop?.requestWindowClose) {
+        if (e.target instanceof Element && e.target.closest(".xterm")) return;
+        e.preventDefault();
+        void window.hoaDesktop.requestWindowClose().catch(report);
+      } else if (e.key.toLowerCase() === "k" && !e.shiftKey) {
+        e.preventDefault();
+        setCommandPaletteOpen(v => !v);
+      } else if (e.key === "," && !e.shiftKey) {
         e.preventDefault();
         setSettingsState(prev => ({ open: !prev.open, tab: prev.tab }));
       } else if (e.key === "`") {
         e.preventDefault();
         if (terminalOpen) {
           setTerminalOpen(false);
-        } else if (rightOpen && rightTab === "terminal") {
+        } else if (rightOpen && rightActiveSurfaceId === "terminal") {
           setRightOpen(false);
+          setRightMaximized(false);
         } else {
-          setTerminalOpen(false);
-          setRightOpen(true);
-          setRightTab("terminal");
+          openRightPanel("terminal");
         }
-      } else if (e.key.toLowerCase() === "b") {
+      } else if (e.key.toLowerCase() === "b" && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen(v => !v);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rightOpen, rightTab, terminalOpen]);
+  }, [rightOpen, rightActiveSurfaceId, terminalOpen, openRightPanel, report]);
 
   const workspace = data.workspaces.find(w => w.id === selection?.workspaceId);
   const session = data.sessions.find(s => s.id === selection?.sessionId);
@@ -357,8 +532,7 @@ export function App() {
         }
         await refresh();
         setSideChatSessionId(res.session.id);
-        setRightOpen(true);
-        setRightTab("sidechat");
+        openRightPanel("sidechat");
         loadSideChatDetail(res.session.id);
         return true;
       } catch (err) {
@@ -387,9 +561,7 @@ export function App() {
   const runInTerminal = useCallback(
     async (command: string) => {
       if (!workspace) return;
-      setTerminalOpen(false);
-      setRightOpen(true);
-      setRightTab("terminal");
+      openRightPanel("terminal");
       let term = dataRef.current.terminals.find(t => t.workspaceId === workspace.id && t.alive);
       if (!term) {
         try {
@@ -419,7 +591,15 @@ export function App() {
         data,
         online,
         theme,
-        drafts: draftsRef.current,
+        appearance,
+        updateAppearance,
+        notificationMode,
+        updateNotificationMode,
+        persistDrafts,
+        updateDraftPersistence,
+        drafts,
+        draftRevisions,
+        setSessionDraft,
         workspace,
         session,
         detail,
@@ -474,22 +654,27 @@ export function App() {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen(v => !v)}
           rightOpen={rightOpen}
-          onToggleRight={() => setRightOpen(v => !v)}
-          terminalOpen={(rightOpen && rightTab === "terminal") || terminalOpen}
+          onToggleRight={() => {
+            setRightOpen(v => {
+              if (v) setRightMaximized(false);
+              return !v;
+            });
+          }}
+          terminalOpen={(rightOpen && rightActiveSurfaceId === "terminal") || terminalOpen}
           onToggleTerminal={() => {
             if (terminalOpen) {
               setTerminalOpen(false);
-            } else if (rightOpen && rightTab === "terminal") {
+            } else if (rightOpen && rightActiveSurfaceId === "terminal") {
               setRightOpen(false);
+              setRightMaximized(false);
             } else {
-              setTerminalOpen(false);
-              setRightOpen(true);
-              setRightTab("terminal");
+              openRightPanel("terminal");
             }
           }}
           onOpenApprovals={() => setApprovalsOpen(true)}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           theme={theme}
-          onToggleTheme={() => setTheme(t => (t === "dark" ? "light" : "dark"))}
+          onToggleTheme={() => updateAppearance({ mode: theme === "dark" ? "light" : "dark" })}
         />
 
         {error && (
@@ -508,16 +693,33 @@ export function App() {
           {sidebarOpen && <Sidebar />}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <div className="flex min-h-0 flex-1 overflow-hidden">
-              <ConversationPane />
+              <div
+                className={
+                  rightOpen && rightMaximized
+                    ? "hidden"
+                    : "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                }
+              >
+                <ConversationPane />
+              </div>
               {rightOpen && (
                 <RightPanel
                   tab={rightTab}
+                  tabNonce={rightTabNonce}
+                  maximized={rightMaximized}
+                  onToggleMaximize={() => setRightMaximized(v => !v)}
+                  onClose={() => {
+                    setRightMaximized(false);
+                    setRightOpen(false);
+                  }}
                   onTabChange={nextTab => {
                     if (nextTab === "terminal") setTerminalOpen(false);
                     setRightTab(nextTab);
                   }}
+                  onActiveSurfaceChange={setRightActiveSurfaceId}
                   onDockTerminalBottom={() => {
                     setTerminalOpen(true);
+                    setRightMaximized(false);
                     setRightTab("files");
                   }}
                 />
@@ -542,6 +744,33 @@ export function App() {
           tab={settingsState.tab}
           onTabChange={tab => setSettingsState({ open: true, tab })}
           onClose={() => setSettingsState(prev => ({ ...prev, open: false }))}
+        />
+
+        <CommandPalette
+          open={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          workspaces={data.workspaces}
+          sessions={data.sessions}
+          activeWorkspace={workspace}
+          activeSession={session}
+          theme={theme}
+          onSelectSession={(workspaceId, sessionId) => setSelection({ workspaceId, sessionId })}
+          onSelectWorkspace={workspaceId => {
+            const firstSess =
+              data.sessions.find(s => s.workspaceId === workspaceId && !s.isSideChat) ??
+              data.sessions.find(s => s.workspaceId === workspaceId);
+            setSelection({ workspaceId, sessionId: firstSess?.id });
+          }}
+          onCreateSession={ws => void createSession(ws)}
+          onCreateWorkspace={() => openCreateWorkspace()}
+          onOpenSettings={tab => setSettingsState({ open: true, tab })}
+          onOpenRightPanel={tab => openRightPanel(tab)}
+          onOpenSideChat={() => void openSideChat()}
+          onToggleTheme={() => updateAppearance({ mode: theme === "dark" ? "light" : "dark" })}
+          onCheckAgentUpdates={() => {
+            setSettingsState({ open: true, tab: "environment" });
+            void api.checkAgentUpdates({ force: true }).then(() => refresh()).catch(report);
+          }}
         />
 
         <ApprovalDrawer open={approvalsOpen} onClose={() => setApprovalsOpen(false)} />
