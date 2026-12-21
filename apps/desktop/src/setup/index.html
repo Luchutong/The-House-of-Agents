@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地环境 · The House of Agents</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/setup.js"></script>
+</head>
+<body>
+  <main>
+    <h1>本地环境</h1>
+    <p id="status" role="status">正在检查本地后端…</p>
+    <fieldset id="wsl" hidden>
+      <legend>WSL2</legend>
+      <label><input id="enabled" type="checkbox"> 启用 WSL2 后端</label>
+      <label for="distro">Linux 发行版</label>
+      <select id="distro"><option value="">自动选择 WSL2 发行版</option></select>
+    </fieldset>
+    <dl id="runtime" hidden>
+      <dt>架构</dt><dd id="architecture"></dd>
+      <dt>Node.js</dt><dd id="node"></dd>
+      <dt>Claude CLI</dt><dd id="claude"></dd>
+      <dt>Codex CLI</dt><dd id="codex"></dd>
+      <dt>应用数据目录</dt><dd id="home"></dd>
+    </dl>
+    <div class="actions">
+      <button id="retry">重新检查</button>
+      <button id="open" disabled>打开工作台</button>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,35 @@
+{
+  "name": "the-house-of-agents",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first, workspace-isolated multi-agent workbench for CTF competitions on Windows + WSL2",
+  "license": "MIT",
+  "packageManager": "pnpm@10.11.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "node-pty",
+      "electron"
+    ]
+  },
+  "scripts": {
+    "build": "pnpm -r --sort run build",
+    "typecheck": "pnpm -r --sort run typecheck",
+    "test": "pnpm --filter @hoa/agent-runtime test && pnpm --filter @hoa/desktop test && pnpm --filter @hoa/server test",
+    "test:acceptance": "pnpm --filter @hoa/acceptance-tests test",
+    "dev:server": "pnpm --filter @hoa/server dev",
+    "dev:web": "pnpm --filter @hoa/web dev",
+    "start": "pnpm --filter @hoa/server start",
+    "desktop": "pnpm --filter @hoa/desktop start",
+    "desktop:package:win": "pnpm build && pnpm --filter @hoa/desktop package:win"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

@@ -1,0 +1,272 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+@custom-variant dark (&:is(.dark, .dark *));
+
+/*
+ * Design tokens adapted from T3 Code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+ * with independent branding and layout tailored for The House of Agents.
+ */
+:root {
+  --canvas: #fafafa;
+  --chrome: #fafafa;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-overlay: #ffffff;
+  --sidebar: #f5f5f7;
+  --sidebar-foreground: #18181b;
+  --sidebar-muted: #71717a;
+  --sidebar-row-hover: #ececef;
+  --sidebar-row-active: #e4e4e7;
+  --sidebar-border: #e4e4e7;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --input-bg: #f4f4f5;
+  --foreground: #18181b;
+  --muted-foreground: #71717a;
+  --accent: #346bf1;
+  --accent-hover: #2959d4;
+  --accent-foreground: #ffffff;
+  --message-surface: #f4f4f5;
+  --code-bg: #f4f4f5;
+  --terminal-bg: #fafafa;
+  --terminal-fg: #18181b;
+  --scrollbar-thumb: rgb(0 0 0 / 18%);
+  --scrollbar-thumb-hover: rgb(0 0 0 / 32%);
+  --shadow-composer: 0 2px 10px -2px rgb(0 0 0 / 8%), 0 1px 2px rgb(0 0 0 / 5%);
+  --shadow-dialog: 0 24px 64px -20px rgb(0 0 0 / 28%);
+  --topbar-height: 42px;
+  --radius: 0.625rem;
+}
+
+.dark {
+  --canvas: #0a0a0a;
+  --chrome: #0a0a0a;
+  --surface: #111111;
+  --surface-raised: #161618;
+  --surface-overlay: #141416;
+  --sidebar: #000000;
+  --sidebar-foreground: #f1f3f7;
+  --sidebar-muted: #8a8a93;
+  --sidebar-row-hover: #131315;
+  --sidebar-row-active: #1a1b1e;
+  --sidebar-border: #17171a;
+  --border: #1d1d21;
+  --border-strong: #2a2a30;
+  --input-bg: #18181b;
+  --foreground: #f5f5f5;
+  --muted-foreground: #8c8c94;
+  --accent: #346bf1;
+  --accent-hover: #3d75ff;
+  --accent-foreground: #ffffff;
+  --message-surface: #161618;
+  --code-bg: #111113;
+  --terminal-bg: #0a0a0a;
+  --terminal-fg: #f5f5f5;
+  --scrollbar-thumb: rgb(255 255 255 / 18%);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 32%);
+  --shadow-composer: 0 16px 36px -18px rgb(0 0 0 / 85%), inset 0 1px rgb(255 255 255 / 5%);
+  --shadow-dialog: inset 0 1px rgb(255 255 255 / 5%), 0 28px 72px -18px rgb(0 0 0 / 92%);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--canvas);
+    color: var(--foreground);
+    font-family:
+      -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
+      system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color-scheme: dark;
+  }
+
+  html:not(.dark) {
+    color-scheme: light;
+  }
+
+  * {
+    border-color: var(--border);
+  }
+}
+
+.font-mono-code {
+  font-family:
+    ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+/* Native Electron frameless window titlebar drag region */
+.titlebar-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* T3 Code glass surface utilities */
+.dialog-glass {
+  background: color-mix(in srgb, var(--surface-overlay) 92%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+  backdrop-filter: blur(18px) saturate(1.1);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-dialog);
+}
+
+.dropdown-glass {
+  background: color-mix(in srgb, var(--surface-overlay) 96%, transparent);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 16px 40px -12px rgb(0 0 0 / 70%), inset 0 1px rgb(255 255 255 / 5%);
+}
+
+.composer-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-composer);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+}
+
+/* Subtle T3-style scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* Markdown typography for assistant messages */
+.hoa-markdown {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--foreground);
+  word-break: break-word;
+}
+
+.hoa-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.hoa-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.hoa-markdown p {
+  margin: 0.55rem 0;
+}
+
+.hoa-markdown h1,
+.hoa-markdown h2,
+.hoa-markdown h3,
+.hoa-markdown h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 1rem 0 0.45rem;
+  color: var(--foreground);
+}
+
+.hoa-markdown h1 { font-size: 1.25rem; }
+.hoa-markdown h2 { font-size: 1.08rem; }
+.hoa-markdown h3 { font-size: 0.98rem; }
+
+.hoa-markdown ul,
+.hoa-markdown ol {
+  margin: 0.45rem 0;
+  padding-left: 1.35rem;
+}
+
+.hoa-markdown ul { list-style: disc; }
+.hoa-markdown ol { list-style: decimal; }
+.hoa-markdown li { margin: 0.2rem 0; }
+
+.hoa-markdown code {
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.35rem;
+}
+
+.hoa-markdown pre {
+  margin: 0.65rem 0;
+  padding: 0.85rem 1rem;
+  border-radius: 0.65rem;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.hoa-markdown pre code {
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+}
+
+.hoa-markdown blockquote {
+  margin: 0.6rem 0;
+  padding: 0.25rem 0.85rem;
+  border-left: 2px solid var(--border-strong);
+  color: var(--muted-foreground);
+}
+
+.hoa-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7rem 0;
+  font-size: 12px;
+}
+
+.hoa-markdown th,
+.hoa-markdown td {
+  border: 1px solid var(--border);
+  padding: 0.4rem 0.65rem;
+  text-align: left;
+}
+
+.hoa-markdown th {
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.hoa-markdown a {
+  color: #51a2ff;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@keyframes status-pulse {
+  0%, 40% { opacity: 1; }
+  50%, 90% { opacity: 0.45; }
+  100% { opacity: 1; }
+}
+
+.animate-status-pulse {
+  animation: status-pulse 2s infinite;
+}

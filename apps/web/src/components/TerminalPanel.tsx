@@ -1,0 +1,199 @@
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import { Plus, TerminalSquare, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
+import { cn } from "../lib/cn";
+import { useWorkbench } from "../state";
+import { Button } from "./ui/primitives";
+
+export function TerminalViewport({ terminalId, theme }: { terminalId: string; theme: "dark" | "light" }) {
+  const hostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const isDark = theme === "dark";
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 12.5,
+      lineHeight: 1.35,
+      fontFamily: 'ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace',
+      theme: isDark
+        ? {
+            background: "#0a0a0a",
+            foreground: "#f5f5f5",
+            cursor: "#b4cbff",
+            selectionBackground: "#343a47",
+          }
+        : {
+            background: "#fafafa",
+            foreground: "#18181b",
+            cursor: "#26384e",
+            selectionBackground: "#d0d6dd",
+          },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+
+    const syncSize = () => {
+      try {
+        fit.fit();
+        if (term.cols > 0 && term.rows > 0) {
+          api.send({ type: "terminal.resize", terminalId, cols: term.cols, rows: term.rows });
+        }
+      } catch {
+        // ignore layout race
+      }
+    };
+
+    const unsubscribe = api.subscribeTerminal(terminalId, chunk => {
+      if (chunk) term.write(chunk);
+    });
+    const dataDisposable = term.onData(data => {
+      api.send({ type: "terminal.input", terminalId, data });
+    });
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(host);
+    requestAnimationFrame(syncSize);
+
+    return () => {
+      observer.disconnect();
+      dataDisposable.dispose();
+      unsubscribe();
+      term.dispose();
+    };
+  }, [terminalId, theme]);
+
+  return <div ref={hostRef} className="h-full w-full px-2 py-1.5" />;
+}
+
+export function TerminalPanel({
+  onClose,
+  theme,
+}: {
+  onClose: () => void;
+  theme: "dark" | "light";
+}) {
+  const { data, workspace, refresh, report } = useWorkbench();
+  const [height, setHeight] = useState(250);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+
+  const terminals = data.terminals.filter(t => workspace && t.workspaceId === workspace.id && t.alive);
+  const currentId = terminals.some(t => t.id === activeTabId) ? activeTabId : terminals[0]?.id ?? null;
+
+  const handleCreate = async () => {
+    if (!workspace) return;
+    try {
+      const created = await api.createTerminal(workspace.id, {
+        title: `终端 ${terminals.length + 1}`,
+      });
+      setActiveTabId(created.id);
+      await refresh();
+    } catch (err) {
+      report(err);
+    }
+  };
+
+  const handleKill = async (terminalId: string) => {
+    if (!workspace) return;
+    try {
+      await api.deleteTerminal(workspace.id, terminalId);
+      await refresh();
+    } catch (err) {
+      report(err);
+    }
+  };
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = height;
+    const onMove = (moveEvent: MouseEvent) => {
+      const next = Math.max(150, Math.min(540, startHeight + (startY - moveEvent.clientY)));
+      setHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  return (
+    <section
+      style={{ height }}
+      className="flex shrink-0 flex-col border-t border-[var(--border)] bg-[var(--terminal-bg)]"
+    >
+      {/* Top drag handle */}
+      <div
+        onMouseDown={startResize}
+        className="h-1 w-full cursor-row-resize bg-transparent transition-colors hover:bg-[var(--accent)]/50"
+      />
+
+      {/* Tab strip */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]/70 px-2.5">
+        <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+          <span className="mr-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--muted-foreground)]">
+            <TerminalSquare className="h-3.5 w-3.5" />
+            <span>{workspace ? workspace.name : "终端"}</span>
+          </span>
+          {terminals.map(t => (
+            <div
+              key={t.id}
+              onClick={() => setActiveTabId(t.id)}
+              className={cn(
+                "group flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors cursor-pointer",
+                currentId === t.id
+                  ? "border-[var(--border-strong)] bg-[var(--canvas)] text-[var(--foreground)]"
+                  : "border-transparent text-[var(--muted-foreground)] hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)]",
+              )}
+            >
+              <span className="truncate">{t.title}</span>
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  void handleKill(t.id);
+                }}
+                className="rounded p-0.5 opacity-60 hover:bg-[var(--sidebar-row-active)] hover:opacity-100"
+                aria-label="关闭终端"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+          {workspace && (
+            <Button variant="ghost-muted" size="icon-xs" onClick={() => void handleCreate()} title="新建工作区终端">
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </div>
+        <Button variant="ghost-muted" size="icon-xs" onClick={onClose} title="隐藏终端面板">
+          <X className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+
+      {/* Viewport */}
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {!workspace ? (
+          <div className="flex h-full items-center justify-center text-[12px] text-[var(--muted-foreground)]">
+            请先选择一个工作区以打开独立终端
+          </div>
+        ) : !currentId ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--muted-foreground)]">
+            <p className="font-mono-code text-[11.5px]">{workspace.rootPath}</p>
+            <Button variant="secondary" size="sm" onClick={() => void handleCreate()}>
+              <Plus className="h-3.5 w-3.5" />
+              <span>在此工作区启动终端</span>
+            </Button>
+          </div>
+        ) : (
+          <TerminalViewport key={currentId} terminalId={currentId} theme={theme} />
+        )}
+      </div>
+    </section>
+  );
+}

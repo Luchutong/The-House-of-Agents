@@ -1,0 +1,28 @@
+{
+  "name": "@hoa/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/main.bundle.mjs",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node scripts/launch-desktop.mjs",
+    "package:win": "node scripts/package-win.mjs"
+  },
+  "dependencies": {
+    "@hoa/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "electron": "^35.2.0",
+    "esbuild": "^0.25.12"
+  }
+}

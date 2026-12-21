@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  font: 16px/1.55 system-ui, sans-serif;
+  background: #0b0f14;
+  color: #e6edf3;
+}
+body { margin: 0; padding: 7vh 1.5rem; }
+main { max-width: 38rem; margin: 0 auto; }
+h1 { font-size: 1.75rem; margin: 0 0 1rem; }
+p { color: #bac7d5; white-space: pre-wrap; overflow-wrap: anywhere; }
+fieldset, dl { margin: 1.5rem 0; padding: 1rem; border: 1px solid #334150; border-radius: .5rem; }
+label { display: block; margin-bottom: .5rem; }
+label + label { margin-top: .9rem; }
+dd { margin: 0 0 .5rem; color: #bac7d5; overflow-wrap: anywhere; }
+dd:last-child { margin-bottom: 0; }
+button, select {
+  font: inherit;
+  padding: .4rem .75rem;
+  background: #17212c;
+  color: inherit;
+  border: 1px solid #536781;
+  border-radius: .35rem;
+}
+button:disabled { opacity: .55; }
+button:not(:disabled):hover { background: #263a4f; cursor: pointer; }
+.actions { display: flex; gap: .75rem; margin-top: 1.5rem; }

@@ -1,0 +1,55 @@
+import type {
+  ApprovalRequest,
+  McpServiceRuntime,
+  McpVerificationReport,
+  Session,
+  SessionMessage,
+  TerminalSessionInfo,
+  TokenUsageSummary,
+  ToolCallRecord,
+  Workspace,
+} from "./domain.js";
+
+export type ServerEvent =
+  | { type: "workspace.updated"; workspace: Workspace }
+  | { type: "workspace.closed"; workspaceId: string; reclaimedPids: number[] }
+  | { type: "session.updated"; session: Session }
+  | { type: "session.message.created"; sessionId: string; message: SessionMessage }
+  | {
+      type: "session.message.delta";
+      sessionId: string;
+      messageId: string;
+      delta: string;
+    }
+  | {
+      type: "session.tool_call.updated";
+      sessionId: string;
+      messageId: string;
+      toolCall: ToolCallRecord;
+    }
+  | {
+      type: "session.message.completed";
+      sessionId: string;
+      message: SessionMessage;
+    }
+  | {
+      type: "session.token_usage";
+      sessionId: string;
+      usage: TokenUsageSummary;
+    }
+  | {
+      type: "session.mcp.report";
+      sessionId: string;
+      report: McpVerificationReport;
+    }
+  | { type: "approval.created"; approval: ApprovalRequest }
+  | { type: "approval.updated"; approval: ApprovalRequest }
+  | { type: "terminal.created"; terminal: TerminalSessionInfo }
+  | { type: "terminal.output"; terminalId: string; workspaceId: string; data: string }
+  | { type: "terminal.exited"; terminalId: string; workspaceId: string; exitCode: number | null }
+  | { type: "mcp.service.updated"; service: McpServiceRuntime }
+  | { type: "mcp.service.log"; mcpServerId: string; line: string };
+
+export type ClientEvent =
+  | { type: "terminal.input"; terminalId: string; data: string }
+  | { type: "terminal.resize"; terminalId: string; cols: number; rows: number };
