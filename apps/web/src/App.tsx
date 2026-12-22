@@ -82,6 +82,8 @@ export function App() {
   const [detail, setDetail] = useState<SessionDetailResponse | undefined>();
   const [policies, setPoliciesState] = useState<WorkspaceMcpPolicy[] | undefined>();
   const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
+  const [reloadingSkills, setReloadingSkills] = useState(false);
+  const lastSkillsScanRef = useRef(0);
   const [error, setError] = useState("");
   const [backendEpoch, setBackendEpoch] = useState(0);
 
@@ -324,6 +326,35 @@ export function App() {
     [report],
   );
 
+  const refreshWorkspaceSkills = useCallback(
+    async (workspaceId: string | undefined, hotReload = false) => {
+      if (!workspaceId) return null;
+      lastSkillsScanRef.current = Date.now();
+      if (hotReload) setReloadingSkills(true);
+      try {
+        if (hotReload) {
+          const res = await api.reloadSkills(workspaceId);
+          if (activeWorkspaceIdRef.current === workspaceId) setSkills(res.skills);
+          return res;
+        }
+        const res = await api.skills(workspaceId);
+        if (activeWorkspaceIdRef.current === workspaceId) setSkills(res.skills);
+        return { ...res, reloadedSessions: 0, pendingSessions: 0 };
+      } catch (err) {
+        if (hotReload) report(err);
+        return null;
+      } finally {
+        if (hotReload) setReloadingSkills(false);
+      }
+    },
+    [report],
+  );
+
+  const reloadSkills = useCallback(
+    () => refreshWorkspaceSkills(activeWorkspaceIdRef.current, true),
+    [refreshWorkspaceSkills],
+  );
+
   const loadWorkspacePolicies = useCallback(
     (workspaceId: string | undefined) => {
       activeWorkspaceIdRef.current = workspaceId;
@@ -338,16 +369,9 @@ export function App() {
         .catch(err => {
           if (activeWorkspaceIdRef.current === workspaceId) report(err);
         });
-      void api
-        .skills(workspaceId)
-        .then(res => {
-          if (activeWorkspaceIdRef.current === workspaceId) setSkills(res.skills);
-        })
-        .catch(() => {
-          if (activeWorkspaceIdRef.current === workspaceId) setSkills([]);
-        });
+      void refreshWorkspaceSkills(workspaceId, false);
     },
-    [report],
+    [report, refreshWorkspaceSkills],
   );
 
   // Initial bootstrap + WebSocket connection
@@ -395,6 +419,10 @@ export function App() {
             }
           }
         }
+        if (event.type === "session.message.completed" && event.message.status === "completed") {
+          const wid = activeWorkspaceIdRef.current;
+          if (wid) void refreshWorkspaceSkills(wid, false);
+        }
         bootstrapEventsRef.current?.push(event);
         setData(prev => applyEvent(prev, event));
         if (detailSessionIdRef.current) {
@@ -420,7 +448,23 @@ export function App() {
 
   useEffect(() => {
     loadSessionDetail(selection?.sessionId);
-  }, [selection?.sessionId, loadSessionDetail]);
+    // Re-scan skills when creating or switching sessions so newly installed skills show up immediately.
+    const wid = selection?.workspaceId;
+    if (wid && Date.now() - lastSkillsScanRef.current > 1000) {
+      void refreshWorkspaceSkills(wid, false);
+    }
+  }, [selection?.sessionId, selection?.workspaceId, loadSessionDetail, refreshWorkspaceSkills]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      const wid = activeWorkspaceIdRef.current;
+      if (wid && Date.now() - lastSkillsScanRef.current > 2000) {
+        void refreshWorkspaceSkills(wid, false);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshWorkspaceSkills]);
 
   useEffect(() => {
     loadSideChatDetail(sideChatSessionId);
@@ -605,6 +649,8 @@ export function App() {
         detail,
         policies,
         skills,
+        reloadingSkills,
+        reloadSkills,
         rightOpen,
         rightTab,
         openRightPanel,

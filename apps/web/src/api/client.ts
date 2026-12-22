@@ -112,6 +112,8 @@ export class HoaApiClient {
   files = (key: string, path: string) => this.request<C.WorkspaceFileListResponse>(workspace(key) + "/files?path=" + id(path));
   fileContent = (key: string, path: string) => this.request<C.WorkspaceFileContentResponse>(workspace(key) + "/file-content?path=" + id(path));
   skills = (key: string) => this.request<C.WorkspaceSkillsResponse>(workspace(key) + "/skills");
+  reloadSkills = (key: string) =>
+    this.request<C.ReloadWorkspaceSkillsResponse>(workspace(key) + "/skills/reload", "POST");
   searchFiles = (key: string, query: string) =>
     this.request<C.WorkspaceFileSearchResponse>(workspace(key) + "/file-search?q=" + id(query));
   setPolicies = (key: string, input: C.UpdateWorkspaceMcpPoliciesInput) => this.request<C.WorkspaceMcpPolicy[]>(workspace(key) + "/mcp-policies", "PUT", input);

@@ -43,6 +43,8 @@ class MockAgent implements AgentTransport {
   stops = 0;
   interrupts = 0;
   sent: string[] = [];
+  reloadedSkills: Array<readonly { slashName: string; skillDir: string }[]> = [];
+  hotReloadSupported = true;
   decisions: [NativeRequestId, C.ResolveApprovalInput["decision"], string | undefined][] = [];
   discovered: C.DiscoveredMcpServer[] = [];
   startFailureReport?: C.McpVerificationReport;
@@ -77,6 +79,10 @@ class MockAgent implements AgentTransport {
     this.decisions.push([id, decision, reason]);
   }
   async getMcpStatus() { return this.discovered; }
+  async reloadSkills(skills: readonly { slashName: string; skillDir: string }[]) {
+    this.reloadedSkills.push(skills);
+    return this.hotReloadSupported;
+  }
   getPid() { return this.active ? this.pid : null; }
   getNativeSessionId() { return this.config?.nativeSessionId ?? `thread-${this.pid}`; }
   getIsolatedConfigDir() { return this.config ? join(this.config.hoaHome, this.config.sessionId) : null; }
@@ -769,6 +775,38 @@ describe("RuntimeManager follow-up queue", () => {
     expect(agents[1]?.config?.nativeSessionId).toBe("thread-1000");
     expect(agents[1]?.sent).toEqual(["Promote after hang"]);
     expect(runtime.getSession(session.id).session.nativeSessionId).toBe("thread-1000");
+  });
+
+  it("mounts discovered skills and hot-reloads new skills in place without restarting", async () => {
+    const home = join(dir, "home");
+    const firstSkillDir = join(home, ".claude", "skills", "first-skill");
+    mkdirSync(firstSkillDir, { recursive: true });
+    writeFileSync(join(firstSkillDir, "SKILL.md"), "---\nname: first-skill\ndescription: First\n---\n");
+    vi.stubEnv("HOME", home);
+
+    const { runtime, workspace, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Initial turn" });
+    expect(agents[0]?.config?.mountedSkills?.map(s => s.slashName)).toEqual(["first-skill"]);
+    agents[0]!.complete();
+
+    // Install a second skill (including a user-home symlink) while the session stays alive.
+    const externalDir = join(home, "work", "linked-skill");
+    mkdirSync(externalDir, { recursive: true });
+    writeFileSync(join(externalDir, "SKILL.md"), "---\nname: linked-skill\ndescription: Linked\n---\n");
+    symlinkSync(externalDir, join(home, ".claude", "skills", "linked-skill"));
+
+    const reloaded = await runtime.reloadWorkspaceSkills(workspace.id);
+    expect(reloaded.skills.map(s => s.slashName)).toEqual(["first-skill", "linked-skill"]);
+    expect(reloaded.reloadedSessions).toBe(1);
+    expect(reloaded.pendingSessions).toBe(0);
+    expect(agents).toHaveLength(1);
+    expect(agents[0]?.stops).toBe(0);
+    expect(agents[0]?.reloadedSkills.at(-1)?.map(s => s.slashName)).toEqual(["first-skill", "linked-skill"]);
+
+    // Subsequent message still reuses the warm process with zero restart.
+    await runtime.sendMessage(session.id, { content: "Use linked skill" });
+    expect(agents).toHaveLength(1);
+    expect(agents[0]?.sent).toEqual(["Initial turn", "Use linked skill"]);
   });
 
   it("enforces T3-style session transition policy and context-preservation invariants", () => {

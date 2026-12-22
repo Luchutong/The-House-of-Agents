@@ -88,24 +88,21 @@ function pngChunk(type, data) {
   return Buffer.concat([len, tag, data, crc]);
 }
 
-function renderHoaIconPng(size = 256) {
-  const stride = size * 4 + 1;
-  const raw = Buffer.alloc(stride * size);
+function renderHoaPixelsRgba(size = 256) {
+  const rgba = Buffer.alloc(size * size * 4);
   const cx = size / 2;
   const cy = size / 2;
   const r = size * 0.44;
   const corner = size * 0.19;
 
   for (let y = 0; y < size; y++) {
-    const row = y * stride;
-    raw[row] = 0;
     for (let x = 0; x < size; x++) {
-      const px = row + 1 + x * 4;
+      const px = (y * size + x) * 4;
       const dx = Math.abs(x - cx) - (r - corner);
       const dy = Math.abs(y - cy) - (r - corner);
       const dist = Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - corner;
       if (dist > 1.0) {
-        raw[px] = 0; raw[px + 1] = 0; raw[px + 2] = 0; raw[px + 3] = 0;
+        rgba[px] = 0; rgba[px + 1] = 0; rgba[px + 2] = 0; rgba[px + 3] = 0;
         continue;
       }
       const alpha = dist > -1.0 ? Math.max(0, Math.min(255, Math.round((1 - (dist + 1) / 2) * 255))) : 255;
@@ -114,38 +111,45 @@ function renderHoaIconPng(size = 256) {
       let R = 13 + Math.round((y / size) * 10);
       let G = 19 + Math.round((y / size) * 12);
       let B = 28 + Math.round((y / size) * 16);
-      if (dist > -5) {
+      if (dist > -Math.max(1.5, size * 0.02)) {
         R = 34; G = 197; B = 158;
       }
 
       // Geometric house roof + isolated agent chambers motif
       const nx = (x - cx) / size;
       const ny = (y - cy) / size;
-      // Outer roof chevron
       const roofY = -0.26 + Math.abs(nx) * 0.85;
       const inRoof = Math.abs(nx) <= 0.28 && ny >= roofY - 0.032 && ny <= roofY + 0.032;
-      // Two side walls
       const inWalls = ny >= -0.02 && ny <= 0.24 && (Math.abs(Math.abs(nx) - 0.21) <= 0.024);
-      // Base floor
       const inFloor = Math.abs(nx) <= 0.23 && Math.abs(ny - 0.24) <= 0.022;
-      // Central divider + 3 glowing agent nodes
       const inNodeTop = Math.hypot(nx, ny - 0.03) <= 0.042;
       const inNodeLeft = Math.hypot(nx + 0.11, ny - 0.14) <= 0.036;
       const inNodeRight = Math.hypot(nx - 0.11, ny - 0.14) <= 0.036;
 
       if (inRoof || inWalls || inFloor) {
-        R = 56; G = 189; B = 248; // sky/cyan structure
+        R = 56; G = 189; B = 248;
       }
       if (inNodeTop) {
-        R = 52; G = 211; B = 153; // emerald active node
+        R = 52; G = 211; B = 153;
       } else if (inNodeLeft) {
-        R = 251; G = 191; B = 36; // amber node
+        R = 251; G = 191; B = 36;
       } else if (inNodeRight) {
-        R = 34; G = 211; B = 238; // cyan node
+        R = 34; G = 211; B = 238;
       }
 
-      raw[px] = R; raw[px + 1] = G; raw[px + 2] = B; raw[px + 3] = alpha;
+      rgba[px] = R; rgba[px + 1] = G; rgba[px + 2] = B; rgba[px + 3] = alpha;
     }
+  }
+  return rgba;
+}
+
+function renderHoaIconPng(size = 256) {
+  const rgba = renderHoaPixelsRgba(size);
+  const stride = size * 4 + 1;
+  const raw = Buffer.alloc(stride * size);
+  for (let y = 0; y < size; y++) {
+    raw[y * stride] = 0;
+    rgba.copy(raw, y * stride + 1, y * size * 4, (y + 1) * size * 4);
   }
 
   const ihdr = Buffer.alloc(13);
@@ -163,4 +167,62 @@ function renderHoaIconPng(size = 256) {
   ]);
 }
 
+function renderBmpDibForIco(size) {
+  const rgba = renderHoaPixelsRgba(size);
+  const header = Buffer.alloc(40);
+  header.writeUInt32LE(40, 0);
+  header.writeInt32LE(size, 4);
+  header.writeInt32LE(size * 2, 8); // XOR + AND mask height
+  header.writeUInt16LE(1, 12); // planes
+  header.writeUInt16LE(32, 14); // 32-bit BGRA
+  header.writeUInt32LE(0, 16); // BI_RGB
+
+  const xorMask = Buffer.alloc(size * size * 4);
+  const andRowStride = Math.ceil(size / 32) * 4;
+  const andMask = Buffer.alloc(andRowStride * size);
+
+  for (let y = 0; y < size; y++) {
+    const srcY = size - 1 - y; // bottom-up DIB
+    for (let x = 0; x < size; x++) {
+      const s = (srcY * size + x) * 4;
+      const d = (y * size + x) * 4;
+      xorMask[d] = rgba[s + 2];     // B
+      xorMask[d + 1] = rgba[s + 1]; // G
+      xorMask[d + 2] = rgba[s];     // R
+      xorMask[d + 3] = rgba[s + 3]; // A
+      if (rgba[s + 3] < 128) {
+        andMask[y * andRowStride + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  header.writeUInt32LE(xorMask.length + andMask.length, 20);
+  return Buffer.concat([header, xorMask, andMask]);
+}
+
+function renderHoaIconIco(sizes = [16, 32, 48, 128]) {
+  const images = sizes.map(size => ({ size, data: renderBmpDibForIco(size) }));
+  const header = Buffer.alloc(6);
+  header.writeUInt16LE(0, 0);
+  header.writeUInt16LE(1, 2); // ICO
+  header.writeUInt16LE(images.length, 4);
+
+  const entries = [];
+  let offset = 6 + images.length * 16;
+  for (const img of images) {
+    const entry = Buffer.alloc(16);
+    entry[0] = img.size >= 256 ? 0 : img.size;
+    entry[1] = img.size >= 256 ? 0 : img.size;
+    entry[2] = 0;
+    entry[3] = 0;
+    entry.writeUInt16LE(1, 4);
+    entry.writeUInt16LE(32, 6);
+    entry.writeUInt32LE(img.data.length, 8);
+    entry.writeUInt32LE(offset, 12);
+    entries.push(entry);
+    offset += img.data.length;
+  }
+  return Buffer.concat([header, ...entries, ...images.map(img => img.data)]);
+}
+
 await writeFile(join(distDir, "icon.png"), renderHoaIconPng(256));
+await writeFile(join(distDir, "icon.ico"), renderHoaIconIco([16, 32, 48, 128]));

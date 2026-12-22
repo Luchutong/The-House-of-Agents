@@ -15,7 +15,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "start": "node scripts/launch-desktop.mjs",
-    "package:win": "node scripts/package-win.mjs"
+    "package:win": "node scripts/package-win.mjs",
+    "package:win:installer": "node scripts/package-win-installer.mjs"
   },
   "dependencies": {
     "@hoa/contracts": "workspace:*"

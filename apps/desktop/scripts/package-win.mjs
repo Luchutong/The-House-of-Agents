@@ -19,6 +19,7 @@ for (const required of [
   join(distDir, "main.bundle.mjs"),
   join(distDir, "preload.cjs"),
   join(distDir, "icon.png"),
+  join(distDir, "icon.ico"),
   join(distDir, "setup/index.html"),
   join(webDistDir, "index.html"),
   join(serverBundleDir, "bin.js"),
@@ -81,6 +82,8 @@ await mkdir(join(appDir, "dist"), { recursive: true });
 await cp(join(distDir, "main.bundle.mjs"), join(appDir, "dist/main.bundle.mjs"));
 await cp(join(distDir, "preload.cjs"), join(appDir, "dist/preload.cjs"));
 await cp(join(distDir, "icon.png"), join(appDir, "dist/icon.png"));
+await cp(join(distDir, "icon.ico"), join(appDir, "dist/icon.ico"));
+await cp(join(distDir, "icon.ico"), join(outDir, "icon.ico"));
 await cp(join(distDir, "setup"), join(appDir, "dist/setup"), { recursive: true });
 await writeFile(
   join(appDir, "package.json"),

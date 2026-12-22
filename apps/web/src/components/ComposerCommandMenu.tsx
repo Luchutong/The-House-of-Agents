@@ -1,5 +1,5 @@
 import {
-  BookOpen, Cpu, FileCode, GitFork, LoaderCircle, Network, Plus, RotateCcw, Search,
+  BookOpen, Cpu, FileCode, GitFork, LoaderCircle, Network, Plus, RefreshCw, RotateCcw, Search,
   Sparkles, Split, Terminal, Wand2, type LucideIcon,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef } from "react";
@@ -12,6 +12,8 @@ export interface ComposerCommandMenuProps {
   items: ComposerCommandItem[];
   activeIndex: number;
   loading?: boolean;
+  reloadingSkills?: boolean;
+  onReloadSkills?: () => void;
   onActiveIndexChange: (index: number) => void;
   onSelect: (item: ComposerCommandItem) => void;
   onDismiss: () => void;
@@ -29,6 +31,7 @@ const builtinIcons: Record<BuiltInSlashCommandId, LucideIcon> = {
   terminal: Terminal,
   new: Plus,
   find: Search,
+  "reload-skills": RefreshCw,
 };
 
 const slashGroups = [
@@ -39,7 +42,7 @@ const mentionGroups = [{ type: "file", label: "工作区文件" }] as const;
 
 /** Place inside a positioned composer wrapper. The composer retains keyboard focus. */
 export function ComposerCommandMenu({
-  open, triggerKind, items, activeIndex, loading, onActiveIndexChange, onSelect, onDismiss,
+  open, triggerKind, items, activeIndex, loading, reloadingSkills, onReloadSkills, onActiveIndexChange, onSelect, onDismiss,
 }: ComposerCommandMenuProps) {
   const menuId = useId();
   const menuRef = useRef<HTMLDivElement>(null);
@@ -88,8 +91,21 @@ export function ComposerCommandMenu({
       >
         {groups.map(group => (
           <div key={group.type} role="group" aria-labelledby={`${menuId}-${group.type}`} className="not-first:mt-1 not-first:border-t not-first:border-[var(--border)] not-first:pt-1">
-            <div id={`${menuId}-${group.type}`} className="px-2.5 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
-              {group.label}
+            <div id={`${menuId}-${group.type}`} className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
+              <span>{group.label}</span>
+              {group.type === "skill" && onReloadSkills && (
+                <button
+                  type="button"
+                  disabled={reloadingSkills}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={onReloadSkills}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-normal text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] disabled:opacity-50 cursor-pointer"
+                  title="重新扫描并热重载 Skill"
+                >
+                  <RefreshCw className={cn("h-2.5 w-2.5", reloadingSkills && "animate-spin")} />
+                  <span>{reloadingSkills ? "刷新中…" : "刷新"}</span>
+                </button>
+              )}
             </div>
             {group.rows.map(({ item, index }) => {
               const active = index === activeIndex;

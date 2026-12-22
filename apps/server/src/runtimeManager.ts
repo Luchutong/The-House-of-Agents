@@ -1,8 +1,9 @@
 import {
   buildMcpVerificationReport, ClaudeTransport, CodexTransport, detectOverlappingWorkspaces,
   ensureWorkspaceRuntimeDirs, isSensitiveEnvName, redactSecrets, resolveHoaHome, scanProjectAutoDiscovery,
-  SecretStore, TerminalManager, testModelConnectionCompatibility,
-  type AgentLaunchConfig, type AgentTransport, type AuthorizedMcpServer, type NativeRequestId, type NormalizedAgentEvent,
+  SecretStore, syncMountedSkills, TerminalManager, testModelConnectionCompatibility,
+  type AgentLaunchConfig, type AgentTransport, type AuthorizedMcpServer, type MountedSkillSource,
+  type NativeRequestId, type NormalizedAgentEvent,
 } from "@hoa/agent-runtime";
 import {
   checkAgentProtocolCompatibility,
@@ -12,7 +13,7 @@ import {
 import type * as C from "@hoa/contracts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { AgentMaintenanceManager } from "./agentMaintenance.js";
 import { interruptTools, SqliteStore, type ProviderIdentity, type SessionState } from "./db.js";
@@ -32,6 +33,7 @@ interface RuntimeEntry {
   workspaceId: string;
   generation: number;
   signature: string;
+  skillsSignature: string;
   nativeApprovals: Map<string, NativeRequestId>;
   unsubscribe: () => void;
   stopping?: Promise<number | null>;
@@ -60,6 +62,7 @@ interface Turn {
 interface LaunchPlan {
   config: AgentLaunchConfig;
   signature: string;
+  skillsSignature: string;
   model: C.ModelConnection;
   servers: C.McpServerDef[];
 }
@@ -724,6 +727,37 @@ export class RuntimeManager {
     return { workspaceId, skills: discoverSkills(this.requireWorkspace(workspaceId).rootPath) };
   }
 
+  async reloadWorkspaceSkills(workspaceId: string): Promise<C.ReloadWorkspaceSkillsResponse> {
+    const workspace = this.requireWorkspace(workspaceId);
+    const skills = discoverSkills(workspace.rootPath);
+    const mountedSkills: MountedSkillSource[] = skills.map(skill => ({
+      slashName: skill.slashName,
+      skillDir: dirname(skill.filePath),
+    }));
+    const skillsSignature = JSON.stringify(mountedSkills);
+    let reloadedSessions = 0;
+    let pendingSessions = 0;
+
+    for (const [sessionId, entry] of this.runtimes) {
+      if (entry.workspaceId !== workspaceId || entry.stopping || !entry.transport.getPid()) continue;
+      if (this.turns.has(sessionId)) {
+        const isolatedDir = entry.transport.getIsolatedConfigDir();
+        if (isolatedDir) syncMountedSkills(isolatedDir, mountedSkills);
+        if (entry.skillsSignature !== skillsSignature) pendingSessions++;
+        continue;
+      }
+      const reloaded = await entry.transport.reloadSkills?.(mountedSkills).catch(() => false);
+      if (reloaded === true && entry.transport.getPid() && !entry.stopping) {
+        entry.skillsSignature = skillsSignature;
+        reloadedSessions++;
+      } else if (entry.skillsSignature !== skillsSignature) {
+        pendingSessions++;
+      }
+    }
+
+    return { workspaceId, skills, reloadedSessions, pendingSessions };
+  }
+
   searchWorkspaceFiles(workspaceId: string, query: string): C.WorkspaceFileSearchResponse {
     return { workspaceId, query, ...searchWorkspaceFiles(this.requireWorkspace(workspaceId).rootPath, query) };
   }
@@ -1334,16 +1368,22 @@ export class RuntimeManager {
       profile.supportsReasoning && profile.efforts.length > 0
         ? normalizeReasoningEffort(session.reasoningEffort, profile)
         : undefined;
+    const discoveredSkills = discoverSkills(workspace.rootPath);
+    const mountedSkills: MountedSkillSource[] = discoveredSkills.map(skill => ({
+      slashName: skill.slashName,
+      skillDir: dirname(skill.filePath),
+    }));
+    const skillsSignature = JSON.stringify(mountedSkills);
     const signature = JSON.stringify([
       session.agentType, model.id, model.secretRef, modelConnection, effectiveEffort ?? null, session.approvalMode,
       workspace.rootPath, systemPrompt, workspace.envVars, binaryPath, allowUnauthorizedProjectMcp,
       servers.map(({ id, name, transport, command, args, url, env, secretEnvRefs, serviceConfig }) =>
         [id, name, transport, command, args, url, env, secretEnvRefs, serviceConfig]),
     ]);
-    return { model, servers, signature, config: {
+    return { model, servers, signature, skillsSignature, config: {
       hoaHome: this.hoaHome, workspaceId: workspace.id, workspaceRoot: workspace.rootPath, sessionId: session.id,
       modelConnection, apiKey, ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}), approvalMode: session.approvalMode,
-      mcpServers, systemPrompt, envVars: workspace.envVars, nativeSessionId: session.nativeSessionId,
+      mcpServers, mountedSkills, systemPrompt, envVars: workspace.envVars, nativeSessionId: session.nativeSessionId,
       allowUnauthorizedProjectMcp, knownSecrets: this.knownSecrets, binaryPath,
     } };
   }
@@ -1357,14 +1397,21 @@ export class RuntimeManager {
       runtimeAlive: Boolean(current && !current.stopping && current.transport.getPid()),
       signatureMatches: current?.signature === plan.signature,
     });
-    if (transition.type === "reuse" && current) return current;
+    if (transition.type === "reuse" && current) {
+      if (current.skillsSignature === plan.skillsSignature) return current;
+      const hotReloaded = await current.transport.reloadSkills?.(plan.config.mountedSkills ?? []).catch(() => false);
+      if (hotReloaded === true && current.transport.getPid() && !current.stopping) {
+        current.skillsSignature = plan.skillsSignature;
+        return current;
+      }
+    }
     if (current) await this.stopRuntime(session.id);
     this.checkTurn(turn);
     const transport = this.createTransport(session.agentType);
     const generation = this.requireSession(session.id).runtime.processGeneration + 1;
     const entry: RuntimeEntry = {
       transport, workspaceId: session.workspaceId, generation, signature: plan.signature,
-      nativeApprovals: new Map(), unsubscribe: () => {},
+      skillsSignature: plan.skillsSignature, nativeApprovals: new Map(), unsubscribe: () => {},
     };
     turn.launch = entry;
     this.runtimes.set(session.id, entry);

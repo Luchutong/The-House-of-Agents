@@ -5,6 +5,7 @@ import {
   type WireObject,
 } from "./agentProcess.js";
 import { writePrivateFile } from "./secrets.js";
+import { syncMountedSkills, type MountedSkillSource } from "./skillMount.js";
 import { buildSafeChildEnv, type AgentLaunchConfig, type AgentTransport, type NativeRequestId } from "./types.js";
 
 const approvalMethods = {
@@ -122,6 +123,7 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
       env.HOA_MODEL_API_KEY = config.apiKey;
       const contents = codexConfiguration(this.config, env);
       writePrivateFile(join(env.CODEX_HOME, "config.toml"), contents);
+      syncMountedSkills(env.CODEX_HOME, config.mountedSkills ?? []);
       this.launch(config.binaryPath ?? "codex", [
         "app-server", "--stdio", "--strict-config", "-c", "thread_unload_delay_secs=0",
       ], env);
@@ -263,6 +265,14 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
     if (this.#turn?.id && this.nativeSessionId) {
       await this.#rpc("turn/interrupt", { threadId: this.nativeSessionId, turnId: this.#turn.id });
     }
+  }
+
+  async reloadSkills(skills: readonly MountedSkillSource[]): Promise<boolean> {
+    if (this.isolatedConfigDir) {
+      syncMountedSkills(this.isolatedConfigDir, skills);
+    }
+    // Codex refreshes skills on thread/session load; return false so RuntimeManager performs restart_and_resume.
+    return false;
   }
 
   async resolveApproval(id: NativeRequestId, decision: ResolveApprovalInput["decision"]): Promise<void> {

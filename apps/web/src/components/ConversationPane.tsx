@@ -134,6 +134,8 @@ export function ConversationPane() {
     detail,
     policies,
     skills,
+    reloadingSkills,
+    reloadSkills,
     drafts,
     draftRevisions,
     setSessionDraft,
@@ -191,6 +193,23 @@ export function ConversationPane() {
   const [stashEntries, setStashEntries] = useState<PromptStashEntry[]>(() => loadPromptStash());
   const [stashOpen, setStashOpen] = useState(false);
   const [dismissedAgentBannerKey, setDismissedAgentBannerKey] = useState<string | null>(null);
+  const [skillReloadNotice, setSkillReloadNotice] = useState<string | null>(null);
+  const skillNoticeTimerRef = useRef<number | null>(null);
+
+  const handleManualReloadSkills = useCallback(async () => {
+    const res = await reloadSkills();
+    if (!res) return;
+    const parts = [`已扫描 ${res.skills.length} 个 Skill`];
+    if (res.reloadedSessions > 0) parts.push(`已热重载 ${res.reloadedSessions} 个活跃会话`);
+    else if (res.pendingSessions > 0) parts.push(`${res.pendingSessions} 个会话将于下轮自动生效`);
+    setSkillReloadNotice(parts.join(" · "));
+    if (skillNoticeTimerRef.current) window.clearTimeout(skillNoticeTimerRef.current);
+    skillNoticeTimerRef.current = window.setTimeout(() => setSkillReloadNotice(null), 3500);
+  }, [reloadSkills]);
+
+  useEffect(() => () => {
+    if (skillNoticeTimerRef.current) window.clearTimeout(skillNoticeTimerRef.current);
+  }, []);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const messageElementsRef = useRef(new Map<string, HTMLElement>());
@@ -680,6 +699,10 @@ export function ConversationPane() {
         setSearchOpen(true);
         if (command.args) setSearchQuery(command.args);
         requestAnimationFrame(() => searchInputRef.current?.focus());
+        return true;
+      case "reload-skills":
+        clearDraft();
+        await handleManualReloadSkills();
         return true;
     }
   };
@@ -1260,6 +1283,8 @@ export function ConversationPane() {
               items={commandItems}
               activeIndex={commandActiveIndex}
               loading={trigger?.kind === "mention" && loadingFiles}
+              reloadingSkills={reloadingSkills}
+              onReloadSkills={() => void handleManualReloadSkills()}
               onActiveIndexChange={setCommandActiveIndex}
               onSelect={handleSelectCommandItem}
               onDismiss={() => setCommandMenuDismissed(true)}
@@ -1354,6 +1379,7 @@ export function ConversationPane() {
                     <ComposerToolsPopover
                       approvalMode={effectiveApprovalMode}
                       skillsCount={skills.length}
+                      reloadingSkills={reloadingSkills}
                       hasDraft={Boolean(draft.trim())}
                       stashCount={stashEntries.length}
                       mcpServers={data.mcpServers}
@@ -1369,6 +1395,7 @@ export function ConversationPane() {
                           textareaRef.current?.setSelectionRange(next.length, next.length);
                         });
                       }}
+                      onReloadSkills={() => void handleManualReloadSkills()}
                       onInsertMention={() => {
                         setOpenMenu(null);
                         const prefix = draft && !/\s$/.test(draft) ? `${draft} @` : `${draft}@`;
@@ -1429,6 +1456,15 @@ export function ConversationPane() {
                     <Bookmark className="h-3.5 w-3.5" />
                     <span>{stashEntries.length}</span>
                   </button>
+                )}
+                {/* Transient confirmation after reloading skills */}
+                {skillReloadNotice && (
+                  <span
+                    role="status"
+                    className="inline-flex h-7 items-center rounded-lg bg-[var(--sidebar-row-hover)] px-2 text-[11px] text-[var(--muted-foreground)]"
+                  >
+                    {skillReloadNotice}
+                  </span>
                 )}
               </div>
 

@@ -206,6 +206,7 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
   route("GET", workspace + "/files", (_, [id], url) => runtime.files(id!, url.searchParams.get("path") ?? ""));
   route("GET", workspace + "/file-content", (_, [id], url) => runtime.fileContent(id!, url.searchParams.get("path") ?? ""));
   route("GET", workspace + "/skills", (_, [id]) => runtime.listWorkspaceSkills(id!));
+  route("POST", workspace + "/skills/reload", (_, [id]) => runtime.reloadWorkspaceSkills(id!));
   route("GET", workspace + "/file-search", (_, [id], url) => runtime.searchWorkspaceFiles(id!, url.searchParams.get("q") ?? ""));
   withInput("PUT", workspace + "/mcp-policies",
     object({ policies: array(object({ mcpServerId: string, allowed: bool, enabledByDefault: bool })) }),

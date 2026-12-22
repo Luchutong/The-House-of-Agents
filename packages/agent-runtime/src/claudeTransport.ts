@@ -10,6 +10,7 @@ import {
 } from "./agentProcess.js";
 import { resolveClaudeResumeOptions } from "./claudeResume.js";
 import { writePrivateFile } from "./secrets.js";
+import { syncMountedSkills, type MountedSkillSource } from "./skillMount.js";
 import {
   buildSafeChildEnv, type AgentLaunchConfig, type AgentTransport, type AuthorizedMcpServer, type NativeRequestId,
 } from "./types.js";
@@ -76,6 +77,7 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       if (!("ENABLE_TOOL_SEARCH" in env)) env.ENABLE_TOOL_SEARCH = "false";
       const mcpPath = join(env.CLAUDE_CONFIG_DIR, "mcp.json");
       writePrivateFile(mcpPath, JSON.stringify({ mcpServers: claudeMcpConfig(this.servers, env) }));
+      syncMountedSkills(env.CLAUDE_CONFIG_DIR, config.mountedSkills ?? []);
 
       const nativeId = config.nativeSessionId ?? randomUUID();
       const resumeOptions = config.nativeSessionId
@@ -92,7 +94,7 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
         ...(config.approvalMode === "auto"
           ? ["--dangerously-skip-permissions"]
           : ["--permission-mode", modes[config.approvalMode], "--permission-prompt-tool", "stdio"]),
-        "--setting-sources", "",
+        "--setting-sources", "user",
         "--mcp-config", mcpPath, "--strict-mcp-config", "--model", config.modelConnection.modelId,
         ...(config.reasoningEffort && SUPPORTED_REASONING_EFFORTS["claude-code"].includes(config.reasoningEffort)
           ? ["--effort", config.reasoningEffort]
@@ -157,6 +159,24 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       throw error;
     } finally {
       this.#changingServers = false;
+    }
+  }
+
+  /**
+   * Projects updated skills into the isolated CLAUDE_CONFIG_DIR and triggers Claude Code's
+   * native `reload_plugins` control request so new/updated skills hot-reload in place without
+   * restarting the process or losing context.
+   */
+  async reloadSkills(skills: readonly MountedSkillSource[]): Promise<boolean> {
+    if (this.isolatedConfigDir) {
+      syncMountedSkills(this.isolatedConfigDir, skills);
+    }
+    if (!this.getPid() || this.#turnActive || this.#changingServers) return false;
+    try {
+      await this.#control("reload_plugins");
+      return true;
+    } catch {
+      return false;
     }
   }
 

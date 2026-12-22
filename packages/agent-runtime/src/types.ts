@@ -4,6 +4,7 @@ import type {
 } from "@hoa/contracts";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
+import type { MountedSkillSource } from "./skillMount.js";
 
 /** MCP servers are selected and authorized by the caller before launch. */
 export type AuthorizedMcpServer = Pick<McpServerDef, "name" | "transport"> &
@@ -23,6 +24,7 @@ export interface AgentLaunchConfig {
   reasoningEffort?: ReasoningEffort;
   approvalMode: ApprovalMode;
   mcpServers?: readonly AuthorizedMcpServer[];
+  mountedSkills?: readonly MountedSkillSource[];
   systemPrompt?: string;
   envVars?: Readonly<Record<string, string>>;
   nativeSessionId?: string | null;
@@ -68,6 +70,7 @@ export interface AgentTransport {
   getMcpStatus(): Promise<DiscoveredMcpServer[]>;
   getMcpVerificationReport?(): Promise<McpVerificationReport>;
   updateMcpServers?(servers: readonly AuthorizedMcpServer[]): Promise<void>;
+  reloadSkills?(skills: readonly MountedSkillSource[]): Promise<boolean>;
   stop(): Promise<void>;
   getPid(): number | null;
   getNativeSessionId(): string | null;

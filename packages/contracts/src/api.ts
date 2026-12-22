@@ -214,6 +214,11 @@ export interface WorkspaceSkillsResponse {
   skills: DiscoveredSkill[];
 }
 
+export interface ReloadWorkspaceSkillsResponse extends WorkspaceSkillsResponse {
+  reloadedSessions: number;
+  pendingSessions: number;
+}
+
 export interface WorkspaceFileSearchResponse {
   workspaceId: string;
   query: string;

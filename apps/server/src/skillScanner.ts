@@ -1,10 +1,26 @@
 import type { DiscoveredSkill, SkillSourceKind } from "@hoa/contracts";
-import { opendirSync, statSync } from "node:fs";
+import { opendirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { readWorkspaceFileContent, resolveContainedPath } from "./fileBrowser.js";
 
 const maxSkillBytes = 64 * 1024;
+
+function isWithinDir(container: string, target: string): boolean {
+  const rel = relative(container, target);
+  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+function readContainedUserSkillFile(homeDir: string, filePath: string): string | null {
+  const realHome = realpathSync.native(homeDir);
+  const realFile = realpathSync.native(filePath);
+  if (!isWithinDir(realHome, realFile)) return null;
+  const stats = statSync(realFile);
+  if (!stats.isFile() || stats.size > maxSkillBytes) return null;
+  const buf = readFileSync(realFile);
+  if (buf.includes(0)) return null;
+  return buf.toString("utf8");
+}
 
 function frontmatterValue(value: string): string {
   if (value.startsWith('"')) {
@@ -60,16 +76,25 @@ export function discoverSkills(workspaceRoot: string): DiscoveredSkill[] {
     { base: home, path: ".agents/skills", source: "agents_user" },
   ];
   const skills = new Map<string, DiscoveredSkill>();
+  const realHome = (() => { try { return realpathSync.native(home); } catch { return home; } })();
   for (const { base, path, source } of roots) {
     let root: string;
     try { root = resolveContainedPath(base, path); } catch { continue; }
+    const allowHomeSymlinks = source !== "workspace";
     const queue = [{ path: "", depth: 0 }];
     const visited = new Set<string>();
     let remaining = 1500;
     for (let index = 0; index < queue.length && remaining > 0 && skills.size < 100; index++) {
       const current = queue[index]!;
       try {
-        const target = resolveContainedPath(root, current.path);
+        let target: string;
+        if (allowHomeSymlinks) {
+          const candidate = realpathSync.native(join(root, current.path));
+          if (!isWithinDir(realHome, candidate)) continue;
+          target = candidate;
+        } else {
+          target = resolveContainedPath(root, current.path);
+        }
         if (visited.has(target) || !statSync(target).isDirectory()) continue;
         visited.add(target);
         const directory = opendirSync(target);
@@ -81,10 +106,16 @@ export function discoverSkills(workspaceRoot: string): DiscoveredSkill[] {
             const child = join(current.path, entry.name);
             if (entry.name === "SKILL.md" && (entry.isFile() || entry.isSymbolicLink())) {
               try {
-                const preview = readWorkspaceFileContent(root, child, maxSkillBytes);
-                if (preview.binary || preview.truncated) continue;
+                let content: string | null = null;
+                if (allowHomeSymlinks) {
+                  content = readContainedUserSkillFile(realHome, join(target, entry.name));
+                } else {
+                  const preview = readWorkspaceFileContent(root, child, maxSkillBytes);
+                  if (!preview.binary && !preview.truncated) content = preview.content;
+                }
+                if (content === null) continue;
                 const filePath = join(target, entry.name);
-                const metadata = skillMetadata(preview.content, filePath);
+                const metadata = skillMetadata(content, filePath);
                 const slashName = normalizeSlashName(metadata.name) || normalizeSlashName(basename(dirname(filePath)));
                 if (!slashName || skills.has(slashName)) continue;
                 skills.set(slashName, { ...metadata, id: `${source}:${slashName}`, slashName, source, filePath });

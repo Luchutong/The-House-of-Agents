@@ -24,7 +24,8 @@
     "dev:web": "pnpm --filter @hoa/web dev",
     "start": "pnpm --filter @hoa/server start",
     "desktop": "pnpm --filter @hoa/desktop start",
-    "desktop:package:win": "pnpm build && pnpm --filter @hoa/desktop package:win"
+    "desktop:package:win": "pnpm build && pnpm --filter @hoa/desktop package:win",
+    "desktop:package:win:installer": "pnpm build && pnpm --filter @hoa/desktop package:win && pnpm --filter @hoa/desktop package:win:installer"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

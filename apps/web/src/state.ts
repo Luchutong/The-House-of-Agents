@@ -4,6 +4,7 @@ import type {
   BootstrapSnapshot,
   DiscoveredSkill,
   McpServiceRuntime,
+  ReloadWorkspaceSkillsResponse,
   ServerEvent,
   Session,
   SessionDetailResponse,
@@ -205,6 +206,8 @@ export interface Workbench {
   detail?: SessionDetailResponse;
   policies?: WorkspaceMcpPolicy[];
   skills: DiscoveredSkill[];
+  reloadingSkills: boolean;
+  reloadSkills: () => Promise<ReloadWorkspaceSkillsResponse | null>;
   rightOpen: boolean;
   rightTab: RightTab;
   openRightPanel: (tab?: RightTab) => void;

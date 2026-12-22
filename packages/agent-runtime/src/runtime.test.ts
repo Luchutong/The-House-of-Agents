@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildMcpVerificationReport, buildSafeChildEnv, claudeHistoryEndsOnFailedRequest, claudeMessagesBeforeTrailingAborts,
   claudeResumeSessionAt, detectOverlappingWorkspaces, ensureWorkspaceRuntimeDirs, redactSecrets,
-  resolveClaudeResumeOptions, scanProjectAutoDiscovery, SecretStore, TerminalManager, testModelConnectionCompatibility,
+  resolveClaudeResumeOptions, scanProjectAutoDiscovery, SecretStore, syncMountedSkills, TerminalManager,
+  testModelConnectionCompatibility,
 } from "./index.js";
 
 let root: string;
@@ -270,5 +271,26 @@ describe("Claude transcript resume helpers (ported from T3 Code)", () => {
     expect(resolveClaudeResumeOptions(root, "sess-failed")).toEqual({
       endsOnFailedRequest: true,
     });
+  });
+
+  it("projects and cleans up mounted skill symlinks inside isolated config directories", () => {
+    const isolated = join(root, "isolated");
+    const skillA = join(root, "src-skills", "alpha");
+    const skillB = join(root, "src-skills", "beta");
+    mkdirSync(skillA, { recursive: true });
+    mkdirSync(skillB, { recursive: true });
+    writeFileSync(join(skillA, "SKILL.md"), "# alpha");
+    writeFileSync(join(skillB, "SKILL.md"), "# beta");
+
+    const skillsDir = syncMountedSkills(isolated, [
+      { slashName: "alpha", skillDir: skillA },
+      { slashName: "../escape", skillDir: skillB },
+    ]);
+    expect(realpathSync(join(skillsDir, "alpha"))).toBe(realpathSync(skillA));
+    expect(() => statSync(join(skillsDir, "..", "escape"))).toThrow();
+
+    syncMountedSkills(isolated, [{ slashName: "beta", skillDir: skillB }]);
+    expect(() => statSync(join(skillsDir, "alpha"))).toThrow();
+    expect(realpathSync(join(skillsDir, "beta"))).toBe(realpathSync(skillB));
   });
 });

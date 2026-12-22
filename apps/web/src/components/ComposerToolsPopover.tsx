@@ -1,4 +1,4 @@
-import { AtSign, Bookmark, BookmarkPlus, Network, ShieldCheck, ShieldOff, Slash } from "lucide-react";
+import { AtSign, Bookmark, BookmarkPlus, Network, RefreshCw, ShieldCheck, ShieldOff, Slash } from "lucide-react";
 import type {
   ApprovalMode,
   McpServerDef,
@@ -21,6 +21,7 @@ const APPROVAL_OPTIONS: ReadonlyArray<{
 export function ComposerToolsPopover({
   approvalMode,
   skillsCount,
+  reloadingSkills,
   hasDraft,
   stashCount,
   mcpServers,
@@ -28,6 +29,7 @@ export function ComposerToolsPopover({
   policies,
   effectiveMcpIds,
   onInsertSlash,
+  onReloadSkills,
   onInsertMention,
   onStashDraft,
   onToggleStashDrawer,
@@ -37,6 +39,7 @@ export function ComposerToolsPopover({
 }: {
   approvalMode: ApprovalMode;
   skillsCount: number;
+  reloadingSkills: boolean;
   hasDraft: boolean;
   stashCount: number;
   mcpServers: McpServerDef[];
@@ -44,6 +47,7 @@ export function ComposerToolsPopover({
   policies: WorkspaceMcpPolicy[];
   effectiveMcpIds: ReadonlySet<string>;
   onInsertSlash: () => void;
+  onReloadSkills: () => void;
   onInsertMention: () => void;
   onStashDraft: () => void;
   onToggleStashDrawer: () => void;
@@ -65,19 +69,32 @@ export function ComposerToolsPopover({
     >
       {/* Compact quick actions */}
       <div className="grid grid-cols-3 gap-1">
-        <button
-          type="button"
-          onClick={onInsertSlash}
-          className="flex flex-col items-start rounded-xl border border-[var(--border)] bg-[var(--surface)]/75 px-2.5 py-2 text-left transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--foreground)]">
-            <Slash className="h-3 w-3 text-[var(--muted-foreground)]" />
-            <span>指令</span>
-          </span>
-          <span className="mt-0.5 text-[10px] text-[var(--muted-foreground)]">
-            {skillsCount > 0 ? `${skillsCount} Skill` : "内置命令"}
-          </span>
-        </button>
+        <div className="flex flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]/75">
+          <div className="flex items-start justify-between gap-1 px-2.5 pt-2">
+            <button
+              type="button"
+              onClick={onInsertSlash}
+              className="flex min-w-0 flex-1 flex-col items-start pb-2 text-left transition-colors hover:opacity-80 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--foreground)]">
+                <Slash className="h-3 w-3 text-[var(--muted-foreground)]" />
+                <span>指令</span>
+              </span>
+              <span className="mt-0.5 text-[10px] text-[var(--muted-foreground)]">
+                {skillsCount > 0 ? `${skillsCount} Skill` : "内置命令"}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={reloadingSkills}
+              onClick={onReloadSkills}
+              title="重新扫描磁盘并热重载 Skill (/reload-skills)"
+              className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={cn("h-3 w-3", reloadingSkills && "animate-spin")} />
+            </button>
+          </div>
+        </div>
 
         <button
           type="button"

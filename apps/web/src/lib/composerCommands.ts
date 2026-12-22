@@ -2,7 +2,7 @@ import type { DiscoveredSkill } from "@hoa/contracts";
 
 export type BuiltInSlashCommandId =
   | "btw" | "side" | "fork" | "clear" | "model" | "agent" | "effort"
-  | "mcp" | "terminal" | "new" | "find";
+  | "mcp" | "terminal" | "new" | "find" | "reload-skills";
 
 export type ComposerTrigger =
   | { kind: "slash"; query: string; start: number; end: number }
@@ -37,6 +37,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly BuiltInCommandItem[] = ([
   { command: "terminal", usage: "/terminal", description: "打开当前工作区的终端面板。" },
   { command: "new", usage: "/new", description: "在当前工作区创建一个新会话。" },
   { command: "find", usage: "/find", description: "在当前会话中搜索消息。" },
+  { command: "reload-skills", usage: "/reload-skills", description: "重新扫描磁盘并热重载当前工作区的 Skill 列表。" },
 ] satisfies Omit<BuiltInCommandItem, "id" | "type" | "trigger" | "label">[]).map(item => ({
   ...item,
   id: `builtin:${item.command}`,
