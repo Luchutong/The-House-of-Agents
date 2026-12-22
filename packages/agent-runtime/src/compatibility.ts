@@ -1,6 +1,6 @@
 import {
   checkAgentProtocolCompatibility,
-  type AgentType, type TestModelConnectionResult,
+  type AgentType, type ReasoningEffort, type TestModelConnectionResult,
 } from "@hoa/contracts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +17,7 @@ export interface TestModelConnectionOptions {
   apiKey: string;
   knownSecrets?: Iterable<string>;
   binaryPath?: string;
+  reasoningEffort?: ReasoningEffort | null;
   timeoutMs?: number;
 }
 
@@ -120,9 +121,12 @@ export async function testModelConnectionCompatibility(options: TestModelConnect
     });
 
     const run = (async () => {
+      const probeEffort = options.reasoningEffort === undefined ? "low" : options.reasoningEffort ?? undefined;
       await transport.start({
         hoaHome: join(root!, "runtime"), workspaceId: "probe", workspaceRoot, sessionId: "probe",
-        modelConnection, apiKey, approvalMode: "manual", reasoningEffort: "low", binaryPath: options.binaryPath,
+        modelConnection, apiKey, approvalMode: "manual",
+        ...(probeEffort ? { reasoningEffort: probeEffort } : {}),
+        binaryPath: options.binaryPath,
         requestTimeoutMs: Math.min(timeoutMs, 30_000), knownSecrets: secrets,
         mcpServers: [{ name: probeName, transport: "stdio", command: process.execPath, args: [serverPath] }],
       });

@@ -2,11 +2,8 @@ import {
   AlertTriangle,
   ArrowUp,
   Bookmark,
-  BookmarkPlus,
   Bot,
-  Check,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   Clock3,
   Copy,
@@ -21,7 +18,6 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  ShieldOff,
   Split,
   Square,
   TerminalSquare,
@@ -29,8 +25,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  checkAgentProtocolCompatibility,
-  SUPPORTED_REASONING_EFFORTS,
+  normalizeReasoningEffort,
+  resolveModelReasoningProfile,
   type AgentType,
   type ApprovalMode,
   type ApprovalRequest,
@@ -57,9 +53,11 @@ import {
   savePromptStash,
   type PromptStashEntry,
 } from "../lib/draftStash";
-import { agentName, approvalModeLabel, protocolLabel, reasoningLabel, useWorkbench } from "../state";
+import { agentName, approvalModeLabel, reasoningLabel, useWorkbench } from "../state";
 import { ComposerCommandMenu } from "./ComposerCommandMenu";
+import { AgentBrandIcon, ComposerModelPopover, EffortSignalBars } from "./ComposerModelPopover";
 import { ComposerStashMenu } from "./ComposerStashMenu";
+import { ComposerToolsPopover } from "./ComposerToolsPopover";
 import { QueuedMessagesBar } from "./QueuedMessagesBar";
 import { TimelineMinimap } from "./TimelineMinimap";
 import { LiveWorkingBar, ToolWorkLog } from "./ToolWorkLog";
@@ -70,7 +68,6 @@ import {
   HoaBrandMark,
   MarkdownContent,
   ModalShell,
-  Switch,
 } from "./ui/primitives";
 
 function InlineApprovalCard({
@@ -131,6 +128,7 @@ function InlineApprovalCard({
 export function ConversationPane() {
   const {
     data,
+    theme,
     workspace,
     session,
     detail,
@@ -156,7 +154,8 @@ export function ConversationPane() {
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
   const [sending, setSending] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"agent" | "model" | "effort" | "approval" | "mcp" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"model" | "tools" | null>(null);
+  const [effortHighlightSeq, setEffortHighlightSeq] = useState(0);
   const [providerConfirm, setProviderConfirm] = useState<{
     input: {
       agentType?: AgentType;
@@ -252,7 +251,7 @@ export function ConversationPane() {
     return () => window.removeEventListener("keydown", onKey);
   }, [session]);
 
-  // Close toolbar popovers on outside click
+  // Close toolbar popovers on outside click or Escape
   useEffect(() => {
     if (!openMenu) return;
     const onDown = (e: MouseEvent) => {
@@ -260,8 +259,17 @@ export function ConversationPane() {
         setOpenMenu(null);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenu(null);
+      }
+    };
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [openMenu]);
 
   // Auto-scroll message stream only when user is near bottom
@@ -383,9 +391,38 @@ export function ConversationPane() {
     return allowedDefaults;
   }, [policies, detail?.mcpOverrides]);
 
+  const effectiveAgentType = session?.pendingConfig?.agentType ?? session?.agentType ?? "claude-code";
+  const effectiveApprovalMode: ApprovalMode = session?.approvalMode ?? "auto";
+  const effectiveModelConnectionId =
+    session?.pendingConfig?.modelConnectionId !== undefined
+      ? session.pendingConfig.modelConnectionId
+      : session?.modelConnectionId;
+
   const activeModel = useMemo(
-    () => data.modelConnections.find(m => m.id === session?.modelConnectionId),
-    [data.modelConnections, session?.modelConnectionId],
+    () => data.modelConnections.find(m => m.id === effectiveModelConnectionId),
+    [data.modelConnections, effectiveModelConnectionId],
+  );
+
+  const reasoningProfile = useMemo(
+    () =>
+      resolveModelReasoningProfile({
+        agentType: effectiveAgentType,
+        modelId: activeModel?.modelId,
+        baseUrl: activeModel?.baseUrl,
+        supportsReasoning: activeModel?.supportsReasoning,
+        supportedReasoningEfforts: activeModel?.capabilities.supportedReasoningEfforts,
+        defaultReasoningEffort: activeModel?.capabilities.defaultReasoningEffort,
+      }),
+    [effectiveAgentType, activeModel],
+  );
+
+  const effectiveReasoningEffort = useMemo(
+    () =>
+      normalizeReasoningEffort(
+        session?.pendingConfig?.reasoningEffort ?? session?.reasoningEffort,
+        reasoningProfile,
+      ),
+    [session?.pendingConfig?.reasoningEffort, session?.reasoningEffort, reasoningProfile],
   );
 
   const pendingApprovals = useMemo(
@@ -531,25 +568,33 @@ export function ConversationPane() {
       reasoningEffort?: ReasoningEffort;
       approvalMode?: ApprovalMode;
     },
-    confirmProviderChange = false,
-  ) => {
-    if (!session) return;
-    setOpenMenu(null);
+    options?: boolean | { confirmProviderChange?: boolean; keepMenuOpen?: boolean },
+  ): Promise<boolean> => {
+    if (!session) return false;
+    const confirmProviderChange =
+      typeof options === "boolean" ? options : Boolean(options?.confirmProviderChange);
+    const keepMenuOpen = typeof options === "object" && Boolean(options?.keepMenuOpen);
+    if (!keepMenuOpen) {
+      setOpenMenu(null);
+    }
     try {
       const res = await api.switchModel(session.id, { ...patch, confirmProviderChange });
       if ("conflict" in res) {
+        setOpenMenu(null);
         setProviderConfirm({
           input: patch,
           message: res.message,
           pending: res.details.pendingConfig as PendingSessionConfig | undefined,
         });
-        return;
+        return false;
       }
       setProviderConfirm(null);
       await refresh();
       reloadDetails();
+      return true;
     } catch (err) {
       report(err);
+      return false;
     }
   };
 
@@ -609,16 +654,14 @@ export function ConversationPane() {
         return true;
       }
       case "model":
+      case "agent":
         clearDraft();
         setOpenMenu("model");
         return true;
-      case "agent":
-        clearDraft();
-        setOpenMenu("agent");
-        return true;
       case "effort":
         clearDraft();
-        setOpenMenu("effort");
+        setEffortHighlightSeq(s => s + 1);
+        setOpenMenu("model");
         return true;
       case "mcp":
         clearDraft();
@@ -1269,307 +1312,117 @@ export function ConversationPane() {
                 isBusy
                   ? "主会话运行中… 直接按 Enter 加入待发队列（自动续跑），或输入 /btw <问题> 并发提问"
                   : activeModel
-                    ? `向 ${agentName(session.agentType)} 发送指令…（/ 指令与 Skill，@ 文件，Alt+S 暂存草稿，Ctrl+K 命令面板）`
+                    ? `向 ${agentName(effectiveAgentType)} 发送指令…（/ 指令，@ 文件）`
                     : "请先选择或配置模型连接…"
               }
               className="max-h-[180px] min-h-[44px] w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none"
             />
 
-            {/* Bottom pill toolbar */}
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)]/70 pt-2">
-              <div className="flex flex-wrap items-center gap-1">
-                {/* Agent pill */}
+            {/* Minimal T3-inspired bottom bar */}
+            <div className="mt-1.5 flex items-center justify-between gap-2 pt-1">
+              {/* Left: single "+" tools & options popover (+ subtle contextual indicators only when active) */}
+              <div className="flex items-center gap-1">
                 <div className="relative">
                   <button
                     type="button"
-                    onClick={() => setOpenMenu(openMenu === "agent" ? null : "agent")}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer"
-                  >
-                    <Bot className="h-3.5 w-3.5" />
-                    <span>{agentName(session.agentType)}</span>
-                    <ChevronDown className="h-3 w-3 opacity-60" />
-                  </button>
-                  {openMenu === "agent" && (
-                    <div className="dropdown-glass absolute bottom-9 left-0 z-30 w-48 rounded-xl p-1">
-                      {(["claude-code", "codex"] as const).map(agent => (
-                        <button
-                          key={agent}
-                          type="button"
-                          onClick={() => void handleSwitchConfig({ agentType: agent })}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--foreground)] hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-                        >
-                          <span>{agentName(agent)}</span>
-                          {session.agentType === agent && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Model selector pill */}
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
+                    aria-label="工具、MCP 与权限设置"
+                    aria-expanded={openMenu === "tools"}
+                    onClick={() => {
+                      setOpenMenu(openMenu === "tools" ? null : "tools");
+                    }}
+                    title={`工具、MCP 与权限设置（MCP ${effectiveMcpIds.size} · ${approvalModeLabel[effectiveApprovalMode]}）`}
                     className={cn(
-                      "inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] font-medium transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer",
-                      activeModel ? "text-[var(--foreground)]" : "text-amber-300",
+                      "relative inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer",
+                      openMenu === "tools" && "bg-[var(--sidebar-row-active)] text-[var(--foreground)]",
                     )}
                   >
-                    <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
-                    <span className="truncate">{activeModel ? activeModel.name : "选择模型连接"}</span>
-                    <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
+                    <Plus
+                      className={cn(
+                        "h-4 w-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        openMenu === "tools" && "rotate-45",
+                      )}
+                    />
+                    {effectiveApprovalMode !== "auto" && openMenu !== "tools" && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-400"
+                      />
+                    )}
                   </button>
-                  {openMenu === "model" && (
-                    <div className="dropdown-glass absolute bottom-9 left-0 z-30 w-80 rounded-xl p-1.5">
-                      <div className="flex items-center justify-between px-2 py-1 text-[11px] text-[var(--muted-foreground)]">
-                        <span>为当前会话切换模型（不影响其他工作区）</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            settings("models");
-                          }}
-                          className="text-[#51a2ff] hover:underline cursor-pointer"
-                        >
-                          管理
-                        </button>
-                      </div>
-                      <div className="mt-1 max-h-60 space-y-0.5 overflow-y-auto">
-                        {data.modelConnections.length === 0 ? (
-                          <div className="px-2 py-4 text-center text-[12px] text-[var(--muted-foreground)]">
-                            尚未配置任何模型连接
-                          </div>
-                        ) : (
-                          data.modelConnections.map(m => {
-                            const compat = checkAgentProtocolCompatibility(session.agentType, m.protocol);
-                            const selected = session.modelConnectionId === m.id;
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                disabled={!compat.compatible}
-                                onClick={() => void handleSwitchConfig({ modelConnectionId: m.id })}
-                                className={cn(
-                                  "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors",
-                                  compat.compatible
-                                    ? "hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-                                    : "opacity-45 cursor-not-allowed",
-                                )}
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--foreground)]">
-                                    <span className="truncate">{m.name}</span>
-                                    {m.capabilities.streaming && m.capabilities.toolCalling && (
-                                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" title="已验证兼容" />
-                                    )}
-                                  </div>
-                                  <div className="mt-0.5 truncate font-mono-code text-[10.5px] text-[var(--muted-foreground)]">
-                                    {m.modelId} · {protocolLabel[m.protocol]}
-                                  </div>
-                                  {!compat.compatible && (
-                                    <div className="mt-0.5 text-[10.5px] text-rose-400">
-                                      与 {agentName(session.agentType)} 协议不兼容
-                                    </div>
-                                  )}
-                                </div>
-                                {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
+
+                  {openMenu === "tools" && (
+                    <ComposerToolsPopover
+                      approvalMode={effectiveApprovalMode}
+                      skillsCount={skills.length}
+                      hasDraft={Boolean(draft.trim())}
+                      stashCount={stashEntries.length}
+                      mcpServers={data.mcpServers}
+                      mcpServices={data.mcpServices}
+                      policies={policies ?? []}
+                      effectiveMcpIds={effectiveMcpIds}
+                      onInsertSlash={() => {
+                        setOpenMenu(null);
+                        const next = draft.startsWith("/") ? draft : "/";
+                        handleDraftChange(next, next.length);
+                        requestAnimationFrame(() => {
+                          textareaRef.current?.focus();
+                          textareaRef.current?.setSelectionRange(next.length, next.length);
+                        });
+                      }}
+                      onInsertMention={() => {
+                        setOpenMenu(null);
+                        const prefix = draft && !/\s$/.test(draft) ? `${draft} @` : `${draft}@`;
+                        handleDraftChange(prefix, prefix.length);
+                        requestAnimationFrame(() => {
+                          textareaRef.current?.focus();
+                          textareaRef.current?.setSelectionRange(prefix.length, prefix.length);
+                        });
+                      }}
+                      onStashDraft={() => {
+                        handleStashCurrentDraft();
+                        setOpenMenu(null);
+                      }}
+                      onToggleStashDrawer={() => {
+                        setOpenMenu(null);
+                        setStashOpen(v => !v);
+                      }}
+                      onSelectApprovalMode={mode =>
+                        void handleSwitchConfig({ approvalMode: mode }, { keepMenuOpen: true })
+                      }
+                      onToggleMcp={(serverId, checked, outsideAllowlist) =>
+                        void handleToggleSessionMcp(serverId, checked, outsideAllowlist)
+                      }
+                      onOpenMcpLibrary={() => {
+                        setOpenMenu(null);
+                        settings("mcp");
+                      }}
+                    />
                   )}
                 </div>
 
-                {/* Reasoning Effort pill */}
-                <div className="relative">
+                {/* Contextual-only subtle chip when permission mode deviates from default skip-permissions */}
+                {effectiveApprovalMode !== "auto" && (
                   <button
                     type="button"
-                    onClick={() => setOpenMenu(openMenu === "effort" ? null : "effort")}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-transparent px-2 text-[12px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer"
+                    onClick={() => setOpenMenu(openMenu === "tools" ? null : "tools")}
+                    title="当前未跳过权限，点击在设置菜单中切换"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-amber-600 transition-colors hover:bg-[var(--sidebar-row-hover)] dark:text-amber-300 cursor-pointer"
                   >
-                    <span>推理：{reasoningLabel[session.reasoningEffort]}</span>
-                    <ChevronDown className="h-3 w-3 opacity-60" />
-                  </button>
-                  {openMenu === "effort" && (
-                    <div className="dropdown-glass absolute bottom-9 left-0 z-30 w-36 rounded-xl p-1">
-                      {SUPPORTED_REASONING_EFFORTS[session.agentType].map(level => (
-                        <button
-                          key={level}
-                          type="button"
-                          onClick={() => void handleSwitchConfig({ reasoningEffort: level })}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--foreground)] hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-                        >
-                          <span>{reasoningLabel[level]}</span>
-                          {session.reasoningEffort === level && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Permission / Approval mode pill (default: auto / skip permissions) */}
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setOpenMenu(openMenu === "approval" ? null : "approval")}
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1 rounded-lg border border-transparent px-2 text-[12px] transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer",
-                      session.approvalMode === "auto"
-                        ? "text-emerald-400 hover:text-emerald-300"
-                        : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                    )}
-                    title="切换 Agent 权限审批模式（比赛推荐：跳过权限）"
-                  >
-                    {session.approvalMode === "auto" ? (
-                      <ShieldOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                    )}
-                    <span>{approvalModeLabel[session.approvalMode]}</span>
-                    <ChevronDown className="h-3 w-3 opacity-60" />
-                  </button>
-                  {openMenu === "approval" && (
-                    <div className="dropdown-glass absolute bottom-9 left-0 z-30 w-56 rounded-xl p-1">
-                      {([
-                        ["auto", "跳过权限", "全自动执行命令与工具（比赛默认）"],
-                        ["auto-edits", "自动编辑", "自动放行文件修改，高危命令需确认"],
-                        ["manual", "逐项审批", "每次工具调用均等待人工确认"],
-                      ] as const).map(([mode, title, desc]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => void handleSwitchConfig({ approvalMode: mode })}
-                          className="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[12px] font-medium text-[var(--foreground)]">{title}</div>
-                            <div className="text-[10.5px] text-[var(--muted-foreground)]">{desc}</div>
-                          </div>
-                          {session.approvalMode === mode && (
-                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Temporary Session MCP pill */}
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setOpenMenu(openMenu === "mcp" ? null : "mcp")}
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer",
-                      effectiveMcpIds.size > 0
-                        ? "text-[var(--foreground)]"
-                        : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                    )}
-                  >
-                    <Network className="h-3.5 w-3.5" />
-                    <span>MCP {effectiveMcpIds.size}</span>
-                  </button>
-                  {openMenu === "mcp" && (
-                    <div className="dropdown-glass absolute bottom-9 left-0 z-30 w-80 rounded-xl p-2">
-                      <div className="mb-1.5 flex items-center justify-between px-1">
-                        <span className="text-[11.5px] font-medium text-[var(--foreground)]">
-                          本会话临时 MCP（不写回工作区默认）
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            settings("mcp");
-                          }}
-                          className="text-[11px] text-[#51a2ff] hover:underline cursor-pointer"
-                        >
-                          资源库
-                        </button>
-                      </div>
-                      <div className="max-h-64 space-y-1 overflow-y-auto">
-                        {data.mcpServers.length === 0 ? (
-                          <p className="py-4 text-center text-[11.5px] text-[var(--muted-foreground)]">
-                            全局资源库暂无 MCP 服务
-                          </p>
-                        ) : (
-                          data.mcpServers.map(srv => {
-                            const policy = (policies ?? []).find(p => p.mcpServerId === srv.id);
-                            const enabled = effectiveMcpIds.has(srv.id);
-                            const outsideAllowlist = !policy?.allowed;
-                            const svc = data.mcpServices.find(s => s.mcpServerId === srv.id);
-                            return (
-                              <div
-                                key={srv.id}
-                                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2"
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--foreground)]">
-                                    <span className="truncate font-mono-code">{srv.name}</span>
-                                    {outsideAllowlist && <Badge tone="warning">临时授权</Badge>}
-                                    {svc?.status === "running" && <Badge tone="success">运行中</Badge>}
-                                  </div>
-                                  {srv.description && (
-                                    <p className="truncate text-[11px] text-[var(--muted-foreground)]">
-                                      {srv.description}
-                                    </p>
-                                  )}
-                                </div>
-                                <Switch
-                                  checked={enabled}
-                                  onChange={checked => void handleToggleSessionMcp(srv.id, checked, outsideAllowlist)}
-                                  label={`切换 ${srv.name}`}
-                                />
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Quick "/" Slash Command hint button */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = draft.startsWith("/") ? draft : "/";
-                    handleDraftChange(next, next.length);
-                    requestAnimationFrame(() => {
-                      textareaRef.current?.focus();
-                      textareaRef.current?.setSelectionRange(next.length, next.length);
-                    });
-                  }}
-                  title="打开斜杠指令与 Skill 列表"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-transparent px-2 font-mono-code text-[11.5px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer"
-                >
-                  <span>/</span>
-                  <span className="hidden sm:inline font-sans">指令{skills.length > 0 ? ` · ${skills.length} Skill` : ""}</span>
-                </button>
-
-                {/* Prompt Stash actions (Alt+S) */}
-                {draft.trim() && (
-                  <button
-                    type="button"
-                    onClick={handleStashCurrentDraft}
-                    title="暂存当前草稿 (Alt+S)"
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-transparent px-2 text-[11.5px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)] cursor-pointer"
-                  >
-                    <BookmarkPlus className="h-3.5 w-3.5" />
-                    <span className="hidden md:inline">暂存</span>
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{approvalModeLabel[effectiveApprovalMode]}</span>
                   </button>
                 )}
+
+                {/* Contextual-only stash badge when stashed drafts exist */}
                 {stashEntries.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setStashOpen(v => !v)}
                     title="查看或恢复已暂存草稿 (Alt+S)"
                     className={cn(
-                      "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] transition-colors cursor-pointer",
+                      "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] transition-colors cursor-pointer",
                       stashOpen
-                        ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--foreground)]"
+                        ? "border-[var(--accent)]/45 bg-[var(--accent)]/12 text-[var(--foreground)]"
                         : "border-transparent text-[var(--muted-foreground)] hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)]",
                     )}
                   >
@@ -1579,8 +1432,82 @@ export function ConversationPane() {
                 )}
               </div>
 
-              {/* Send / Queue / Concurrent-BTW / Stop action */}
+              {/* Right: unified T3-style Model + Reasoning Effort pill + Send/Stop action */}
               <div className="flex items-center gap-1.5">
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-expanded={openMenu === "model"}
+                    onClick={() => {
+                      setOpenMenu(openMenu === "model" ? null : "model");
+                    }}
+                    title={
+                      activeModel
+                        ? `${agentName(effectiveAgentType)} · ${activeModel.name} (${activeModel.modelId})${
+                            reasoningProfile.supportsReasoning
+                              ? ` · 思考强度：${reasoningLabel[effectiveReasoningEffort] ?? effectiveReasoningEffort}`
+                              : ""
+                          }`
+                        : "选择 Agent、模型连接与思考强度"
+                    }
+                    className={cn(
+                      "inline-flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer",
+                      openMenu === "model" && "bg-[var(--sidebar-row-active)]",
+                    )}
+                  >
+                    <AgentBrandIcon agentType={effectiveAgentType} />
+                    <span
+                      className={cn(
+                        "truncate font-medium",
+                        activeModel ? "text-[var(--foreground)]" : "text-amber-600 dark:text-amber-300",
+                      )}
+                    >
+                      {activeModel ? activeModel.name : "选择模型"}
+                    </span>
+                    {reasoningProfile.supportsReasoning && reasoningProfile.efforts.length > 0 && (
+                      <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-[var(--muted-foreground)]">
+                        <span>{reasoningLabel[effectiveReasoningEffort] ?? effectiveReasoningEffort}</span>
+                        <EffortSignalBars
+                          effort={effectiveReasoningEffort}
+                          efforts={reasoningProfile.efforts}
+                          compact
+                        />
+                      </span>
+                    )}
+                    <ChevronDown
+                      className={cn(
+                        "h-3 w-3 shrink-0 text-[var(--muted-foreground)] opacity-60 transition-transform duration-200",
+                        openMenu === "model" && "rotate-180 opacity-90",
+                      )}
+                    />
+                  </button>
+
+                  {openMenu === "model" && (
+                    <ComposerModelPopover
+                      agentType={effectiveAgentType}
+                      theme={theme}
+                      modelConnections={data.modelConnections}
+                      selectedModelId={effectiveModelConnectionId}
+                      reasoningProfile={reasoningProfile}
+                      effectiveReasoningEffort={effectiveReasoningEffort}
+                      effortHighlightSeq={effortHighlightSeq}
+                      onSelectAgent={agent =>
+                        void handleSwitchConfig({ agentType: agent }, { keepMenuOpen: true })
+                      }
+                      onSelectModel={modelConnectionId =>
+                        void handleSwitchConfig({ modelConnectionId }, { keepMenuOpen: true })
+                      }
+                      onSelectEffort={reasoningEffort =>
+                        handleSwitchConfig({ reasoningEffort }, { keepMenuOpen: true })
+                      }
+                      onOpenModelSettings={() => {
+                        setOpenMenu(null);
+                        settings("models");
+                      }}
+                    />
+                  )}
+                </div>
+
                 {isBusy && canSubmitWhileBusy && (
                   <Button
                     variant="default"

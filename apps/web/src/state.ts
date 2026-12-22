@@ -26,7 +26,15 @@ export const protocolLabel = {
   "openai-responses": "OpenAI Responses",
   "openai-chat-completions": "OpenAI Chat Completions",
 };
-export const reasoningLabel = { low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大" };
+export const reasoningLabel: Record<string, string> = {
+  none: "关闭",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+};
 export const approvalModeLabel = {
   auto: "跳过权限",
   "auto-edits": "自动编辑",

@@ -1,10 +1,14 @@
-import type { DiscoveredMcpServer, ReasoningEffort, ResolveApprovalInput, ToolCallRecord } from "@hoa/contracts";
+import {
+  SUPPORTED_REASONING_EFFORTS,
+  type DiscoveredMcpServer, type ReasoningEffort, type ResolveApprovalInput, type ToolCallRecord,
+} from "@hoa/contracts";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
   AgentProcess, array, mcpStatus, message, number, object, string, toolOutput, validateMcpServers,
   type WireObject,
 } from "./agentProcess.js";
+import { resolveClaudeResumeOptions } from "./claudeResume.js";
 import { writePrivateFile } from "./secrets.js";
 import {
   buildSafeChildEnv, type AgentLaunchConfig, type AgentTransport, type AuthorizedMcpServer, type NativeRequestId,
@@ -74,6 +78,13 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       writePrivateFile(mcpPath, JSON.stringify({ mcpServers: claudeMcpConfig(this.servers, env) }));
 
       const nativeId = config.nativeSessionId ?? randomUUID();
+      const resumeOptions = config.nativeSessionId
+        ? resolveClaudeResumeOptions(env.CLAUDE_CONFIG_DIR, config.nativeSessionId)
+        : undefined;
+      if (config.nativeSessionId && resumeOptions && !resumeOptions.endsOnFailedRequest) {
+        env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = "1";
+        env.CLAUDE_CODE_RESUME_REASON = "user_resume";
+      }
       const modes = { manual: "manual", "auto-edits": "acceptEdits", auto: "bypassPermissions" } as const;
       this.launch(config.binaryPath ?? "claude", [
         "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -83,7 +94,11 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
           : ["--permission-mode", modes[config.approvalMode], "--permission-prompt-tool", "stdio"]),
         "--setting-sources", "",
         "--mcp-config", mcpPath, "--strict-mcp-config", "--model", config.modelConnection.modelId,
-        "--effort", config.reasoningEffort, config.nativeSessionId ? "--resume" : "--session-id", nativeId,
+        ...(config.reasoningEffort && SUPPORTED_REASONING_EFFORTS["claude-code"].includes(config.reasoningEffort)
+          ? ["--effort", config.reasoningEffort]
+          : []),
+        config.nativeSessionId ? "--resume" : "--session-id", nativeId,
+        ...(resumeOptions?.resumeSessionAt ? ["--resume-session-at", resumeOptions.resumeSessionAt] : []),
         ...(config.systemPrompt?.trim() ? ["--append-system-prompt", config.systemPrompt] : []),
       ], env);
       await this.#control("initialize", { hooks: {} });
@@ -163,10 +178,37 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     }
   }
 
+  /**
+   * Live-steer an active Claude Code turn (adapted from T3 Code ClaudeAdapter.steerTurn).
+   * Slash commands are declined so they run as a dedicated turn after settlement.
+   */
+  async steerTurn(text: string): Promise<void> {
+    if (!this.getPid() || !this.nativeSessionId || !this.#turnActive || !this.#turnSent) {
+      throw new Error("Claude Code has no active turn to steer");
+    }
+    const trimmed = text.trim();
+    const isPathPrefixed = /^\/[^\s/]*\//u.test(trimmed);
+    if (trimmed.startsWith("/") && !isPathPrefixed) {
+      throw new Error("Slash commands cannot steer a running Claude Code turn");
+    }
+    await this.write({
+      type: "user",
+      session_id: this.nativeSessionId,
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+      priority: "next",
+      ...(isPathPrefixed ? { client_composed: true } : {}),
+      message: { role: "user", content: text },
+    });
+  }
+
   async interrupt(): Promise<void> {
     if (!this.#turnSent) return;
     this.#interrupted = true;
     try {
+      for (const id of [...this.#approvals.keys()]) {
+        await this.resolveApproval(id, "cancel").catch(() => {});
+      }
       await this.#control("interrupt");
     } catch (error) {
       this.#interrupted = false;

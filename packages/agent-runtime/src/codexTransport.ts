@@ -229,9 +229,11 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
     this.#turn = turn;
     try {
       await this.verifyMcp();
+      const effectiveEffort = effort ?? this.config.reasoningEffort;
       const response = await this.#rpc("turn/start", {
         threadId, input: [{ type: "text", text, text_elements: [] }],
-        effort: effort ?? this.config.reasoningEffort, approvalsReviewer: "user",
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        approvalsReviewer: "user",
       });
       turn.id = string(object(response.turn).id) ?? turn.id;
     } catch (error) {
@@ -240,7 +242,24 @@ export class CodexTransport extends AgentProcess implements AgentTransport {
     }
   }
 
+  /** Live-steer an active Codex turn via native `turn/steer` RPC (adapted from T3 Code CodexAdapter.steerTurn). */
+  async steerTurn(text: string): Promise<void> {
+    const threadId = this.nativeSessionId;
+    const expectedTurnId = this.#turn?.id;
+    if (!threadId || !this.getPid() || !expectedTurnId) {
+      throw new Error("Codex has no active turn to steer");
+    }
+    await this.#rpc("turn/steer", {
+      threadId,
+      expectedTurnId,
+      input: [{ type: "text", text, text_elements: [] }],
+    });
+  }
+
   async interrupt(): Promise<void> {
+    for (const id of [...this.#approvals.keys()]) {
+      await this.resolveApproval(id, "cancel").catch(() => {});
+    }
     if (this.#turn?.id && this.nativeSessionId) {
       await this.#rpc("turn/interrupt", { threadId: this.nativeSessionId, turnId: this.#turn.id });
     }

@@ -25,7 +25,9 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
+  SUPPORTED_REASONING_EFFORTS,
   checkAgentProtocolCompatibility,
+  resolveModelReasoningProfile,
   type AgentType,
   type AuthScheme,
   type CreateMcpServerInput,
@@ -34,6 +36,7 @@ import {
   type McpTransportType,
   type ModelConnection,
   type ModelProtocol,
+  type ReasoningEffort,
   type TestModelConnectionResult,
   type WslState,
 } from "@hoa/contracts";
@@ -45,9 +48,9 @@ import {
   type PresetCategory,
 } from "../config/modelPresets";
 import { cn } from "../lib/cn";
-import { agentName, protocolLabel, useWorkbench, type SettingsTab } from "../state";
+import { agentName, protocolLabel, reasoningLabel, useWorkbench, type SettingsTab } from "../state";
 import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel";
-import { Badge, Button, Input, ModalShell } from "./ui/primitives";
+import { Badge, Button, Input, ModalShell, Switch } from "./ui/primitives";
 
 function parseMcpArgs(input: string): string[] {
   const args: string[] = [];
@@ -284,6 +287,10 @@ export function SettingsModal({
   const [mAuthScheme, setMAuthScheme] = useState<AuthScheme>("bearer");
   const [mApiKey, setMApiKey] = useState("");
   const [mContextWindow, setMContextWindow] = useState("128000");
+  const [mSupportsReasoning, setMSupportsReasoning] = useState(true);
+  const [mCustomEffortsEnabled, setMCustomEffortsEnabled] = useState(false);
+  const [mCustomEfforts, setMCustomEfforts] = useState<ReasoningEffort[]>(["low", "medium", "high"]);
+  const [mCustomDefaultEffort, setMCustomDefaultEffort] = useState<ReasoningEffort>("medium");
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestModelConnectionResult>>({});
 
@@ -400,6 +407,13 @@ export function SettingsModal({
     }
   }, [open, tab, addingMcp, editingMcpId]);
 
+  const formPreviewAgent: AgentType = mProtocol === "openai-responses" ? "codex" : "claude-code";
+  const detectedReasoningProfile = resolveModelReasoningProfile({
+    agentType: formPreviewAgent,
+    modelId: mModelId,
+    baseUrl: mBaseUrl,
+  });
+
   const applyPreset = (preset: ModelProviderPreset) => {
     setSelectedPreset(preset);
     setMName(preset.name);
@@ -408,6 +422,15 @@ export function SettingsModal({
     setMAuthScheme(preset.authScheme);
     setMModelId(preset.defaultModelId);
     setMContextWindow(String(preset.contextWindow));
+    const autoProfile = resolveModelReasoningProfile({
+      agentType: preset.protocol === "openai-responses" ? "codex" : "claude-code",
+      modelId: preset.defaultModelId,
+      baseUrl: preset.baseUrl,
+    });
+    setMSupportsReasoning(autoProfile.supportsReasoning);
+    setMCustomEffortsEnabled(false);
+    setMCustomEfforts(autoProfile.efforts.length > 0 ? [...autoProfile.efforts] : ["low", "medium", "high"]);
+    setMCustomDefaultEffort(autoProfile.defaultEffort);
   };
 
   const openAddModel = () => {
@@ -427,12 +450,42 @@ export function SettingsModal({
     setMAuthScheme(model.authScheme);
     setMModelId(model.modelId);
     setMContextWindow(String(model.contextWindow));
+    const explicitEfforts = model.capabilities.supportedReasoningEfforts;
+    const autoProfile = resolveModelReasoningProfile({
+      agentType: model.protocol === "openai-responses" ? "codex" : "claude-code",
+      modelId: model.modelId,
+      baseUrl: model.baseUrl,
+    });
+    setMSupportsReasoning(model.supportsReasoning);
+    setMCustomEffortsEnabled(Boolean(explicitEfforts && explicitEfforts.length > 0));
+    setMCustomEfforts(
+      explicitEfforts && explicitEfforts.length > 0
+        ? [...explicitEfforts]
+        : autoProfile.efforts.length > 0
+          ? [...autoProfile.efforts]
+          : ["low", "medium", "high"],
+    );
+    setMCustomDefaultEffort(model.capabilities.defaultReasoningEffort ?? autoProfile.defaultEffort);
     setMApiKey("");
     setModelFormOpen(true);
   };
 
   const handleSaveModel = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cliAllowed = SUPPORTED_REASONING_EFFORTS[formPreviewAgent];
+    const effectiveCustomEfforts = mCustomEfforts.filter(level => cliAllowed.includes(level));
+    const customPayload =
+      mCustomEffortsEnabled && effectiveCustomEfforts.length > 0
+        ? {
+            supportedReasoningEfforts: effectiveCustomEfforts,
+            defaultReasoningEffort: effectiveCustomEfforts.includes(mCustomDefaultEffort)
+              ? mCustomDefaultEffort
+              : effectiveCustomEfforts[0]!,
+          }
+        : {
+            supportedReasoningEfforts: null,
+            defaultReasoningEffort: null,
+          };
     try {
       if (editingModelId) {
         await api.updateModel(editingModelId, {
@@ -442,6 +495,8 @@ export function SettingsModal({
           modelId: mModelId.trim(),
           authScheme: mAuthScheme,
           contextWindow: Number(mContextWindow) || 128000,
+          supportsReasoning: mSupportsReasoning,
+          ...customPayload,
           ...(mApiKey.trim() ? { apiKey: mApiKey.trim() } : {}),
         });
       } else {
@@ -453,7 +508,13 @@ export function SettingsModal({
           authScheme: mAuthScheme,
           apiKey: mApiKey.trim(),
           contextWindow: Number(mContextWindow) || 128000,
-          supportsReasoning: true,
+          supportsReasoning: mSupportsReasoning,
+          ...(customPayload.supportedReasoningEfforts
+            ? {
+                supportedReasoningEfforts: customPayload.supportedReasoningEfforts,
+                defaultReasoningEffort: customPayload.defaultReasoningEffort,
+              }
+            : {}),
         });
       }
       setModelFormOpen(false);
@@ -927,6 +988,129 @@ export function SettingsModal({
                   </label>
                 </div>
 
+                {/* Model-aware Reasoning Effort Preset & Optional Override */}
+                <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--canvas)] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--foreground)]">
+                        <span>思考强度档位（{detectedReasoningProfile.label}）</span>
+                        {!mCustomEffortsEnabled && mSupportsReasoning && detectedReasoningProfile.efforts.length > 0 && (
+                          <Badge tone="neutral">
+                            {detectedReasoningProfile.efforts
+                              .map(l => (l === detectedReasoningProfile.defaultEffort ? `${reasoningLabel[l]}(默认)` : reasoningLabel[l]))
+                              .join(" / ")}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--muted-foreground)]">
+                        {mSupportsReasoning
+                          ? mCustomEffortsEnabled
+                            ? "已开启自定义档位，可按当前中转/私有模型文档勾选实际支持的思考档位。"
+                            : detectedReasoningProfile.note
+                          : "关闭后对话栏将隐藏思考强度切换，启动 Agent 时不再传递 effort 参数。"}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--muted-foreground)]">
+                        <span>启用思考调节</span>
+                        <Switch
+                          checked={mSupportsReasoning}
+                          onChange={checked => setMSupportsReasoning(checked)}
+                          label="启用思考强度调节"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {mSupportsReasoning && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)]/60 pt-2">
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setMCustomEffortsEnabled(false)}
+                          className={cn(
+                            "rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                            !mCustomEffortsEnabled
+                              ? "bg-[var(--accent)] text-white"
+                              : "bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                          )}
+                        >
+                          自动匹配官方预设
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!mCustomEffortsEnabled && detectedReasoningProfile.efforts.length > 0) {
+                              setMCustomEfforts([...detectedReasoningProfile.efforts]);
+                              setMCustomDefaultEffort(detectedReasoningProfile.defaultEffort);
+                            }
+                            setMCustomEffortsEnabled(true);
+                          }}
+                          className={cn(
+                            "rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                            mCustomEffortsEnabled
+                              ? "bg-[var(--accent)] text-white"
+                              : "bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                          )}
+                        >
+                          自定义档位
+                        </button>
+                      </div>
+
+                      {mCustomEffortsEnabled && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {SUPPORTED_REASONING_EFFORTS[formPreviewAgent].map(level => {
+                            const selected = mCustomEfforts.includes(level);
+                            return (
+                              <button
+                                key={level}
+                                type="button"
+                                onClick={() => {
+                                  setMCustomEfforts(prev => {
+                                    if (prev.includes(level)) {
+                                      if (prev.length <= 1) return prev;
+                                      const next = prev.filter(item => item !== level);
+                                      if (mCustomDefaultEffort === level) setMCustomDefaultEffort(next[0]!);
+                                      return next;
+                                    }
+                                    return [...prev, level];
+                                  });
+                                }}
+                                className={cn(
+                                  "rounded-md border px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
+                                  selected
+                                    ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--foreground)]"
+                                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                                )}
+                              >
+                                {reasoningLabel[level]} ({level})
+                              </button>
+                            );
+                          })}
+                          <select
+                            value={
+                              mCustomEfforts.includes(mCustomDefaultEffort)
+                                ? mCustomDefaultEffort
+                                : mCustomEfforts[0] ?? "medium"
+                            }
+                            onChange={e => setMCustomDefaultEffort(e.target.value as ReasoningEffort)}
+                            title="默认思考档位"
+                            className="h-6 rounded-md border border-[var(--border-strong)] bg-[var(--input-bg)] px-1.5 text-[11px] text-[var(--foreground)] outline-none"
+                          >
+                            {SUPPORTED_REASONING_EFFORTS[formPreviewAgent]
+                              .filter(level => mCustomEfforts.includes(level))
+                              .map(level => (
+                                <option key={level} value={level}>
+                                  默认：{reasoningLabel[level]}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex justify-end gap-2 pt-1">
                   <Button
                     variant="outline"
@@ -956,6 +1140,14 @@ export function SettingsModal({
                   const compatAgents = (["claude-code", "codex"] as const).filter(
                     a => checkAgentProtocolCompatibility(a, model.protocol).compatible,
                   );
+                  const cardProfile = resolveModelReasoningProfile({
+                    agentType: model.protocol === "openai-responses" ? "codex" : "claude-code",
+                    modelId: model.modelId,
+                    baseUrl: model.baseUrl,
+                    supportsReasoning: model.supportsReasoning,
+                    supportedReasoningEfforts: model.capabilities.supportedReasoningEfforts,
+                    defaultReasoningEffort: model.capabilities.defaultReasoningEffort,
+                  });
                   return (
                     <div
                       key={model.id}
@@ -966,6 +1158,13 @@ export function SettingsModal({
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13px] font-semibold text-[var(--foreground)]">{model.name}</span>
                             <Badge tone="accent">{protocolLabel[model.protocol]}</Badge>
+                            {cardProfile.supportsReasoning && cardProfile.efforts.length > 0 ? (
+                              <Badge tone="neutral">
+                                思考：{cardProfile.efforts.map(l => reasoningLabel[l] ?? l).join(" / ")}
+                              </Badge>
+                            ) : (
+                              <Badge tone="neutral">无思考分档</Badge>
+                            )}
                             {model.capabilities.streaming && model.capabilities.toolCalling && (
                               <Badge tone="success">已验证兼容</Badge>
                             )}

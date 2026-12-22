@@ -145,6 +145,8 @@ export interface CreateModelConnectionInput {
   apiKey: string;
   contextWindow?: number;
   supportsReasoning?: boolean;
+  supportedReasoningEfforts?: ReasoningEffort[] | null;
+  defaultReasoningEffort?: ReasoningEffort | null;
 }
 
 export interface UpdateModelConnectionInput {
@@ -156,6 +158,8 @@ export interface UpdateModelConnectionInput {
   apiKey?: string;
   contextWindow?: number;
   supportsReasoning?: boolean;
+  supportedReasoningEfforts?: ReasoningEffort[] | null;
+  defaultReasoningEffort?: ReasoningEffort | null;
 }
 
 export interface TestModelConnectionInput {

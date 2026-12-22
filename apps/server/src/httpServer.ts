@@ -1,4 +1,4 @@
-import { API_ROUTES, SUPPORTED_REASONING_EFFORTS, type ClientEvent } from "@hoa/contracts";
+import { ALL_REASONING_EFFORTS, API_ROUTES, type ClientEvent } from "@hoa/contracts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -52,7 +52,7 @@ function object<T extends Record<string, unknown>>(fields: { [K in keyof T]: Par
 
 const agentType = oneOf(["codex", "claude-code"] as const);
 const approvalMode = oneOf(["manual", "auto-edits", "auto"] as const);
-const effort = oneOf(SUPPORTED_REASONING_EFFORTS.codex);
+const effort = oneOf(ALL_REASONING_EFFORTS);
 const protocol = oneOf(["openai-responses", "openai-chat-completions", "anthropic-messages"] as const);
 const authScheme = oneOf(["api-key", "bearer"] as const);
 const transport = oneOf(["stdio", "http", "sse"] as const);
@@ -65,7 +65,10 @@ const sessionConfig = {
   agentType: optional(agentType), modelConnectionId: optional(nullable(string)),
   reasoningEffort: optional(effort), approvalMode: optional(approvalMode),
 };
-const modelFields = { authScheme: optional(authScheme), contextWindow: optional(integer), supportsReasoning: optional(bool) };
+const modelFields = {
+  authScheme: optional(authScheme), contextWindow: optional(integer), supportsReasoning: optional(bool),
+  supportedReasoningEfforts: optional(nullable(array(effort))), defaultReasoningEffort: optional(nullable(effort)),
+};
 const mcpServiceConfig = object({
   command: string, args: (value, label) => optional(array(string))(value, label) ?? [],
   cwd: optional(string), healthUrl: optional(string), env: optional(stringMap), autoStart: optional(bool),

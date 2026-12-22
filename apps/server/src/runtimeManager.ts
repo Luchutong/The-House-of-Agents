@@ -4,7 +4,11 @@ import {
   SecretStore, TerminalManager, testModelConnectionCompatibility,
   type AgentLaunchConfig, type AgentTransport, type AuthorizedMcpServer, type NativeRequestId, type NormalizedAgentEvent,
 } from "@hoa/agent-runtime";
-import { checkAgentProtocolCompatibility } from "@hoa/contracts";
+import {
+  checkAgentProtocolCompatibility,
+  normalizeReasoningEffort,
+  resolveModelReasoningProfile,
+} from "@hoa/contracts";
 import type * as C from "@hoa/contracts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, statSync } from "node:fs";
@@ -16,7 +20,9 @@ import { findAgentBinary, inspectEnvironmentHealth } from "./envInspector.js";
 import { invalid, missing, ServerError } from "./errors.js";
 import { listWorkspaceFiles, readWorkspaceFileContent, searchWorkspaceFiles } from "./fileBrowser.js";
 import { detectLocalMcpProject, McpServiceManager } from "./mcpServiceManager.js";
+import { decideSessionTransition, shouldResetNativeSessionOnFinish } from "./sessionTransitionPolicy.js";
 import { discoverSkills } from "./skillScanner.js";
+import { DEFAULT_INTERRUPT_CONFIRMATION_TIMEOUT_MS, interruptTurnAndAwaitSettled } from "./turnControl.js";
 
 type SessionConfig = Pick<C.Session, "agentType" | "modelConnectionId" | "reasoningEffort" | "approvalMode">;
 type TurnStatus = Extract<NormalizedAgentEvent, { type: "turn_completed" }>["status"];
@@ -44,6 +50,8 @@ interface Turn {
   launch?: RuntimeEntry;
   delivery?: Promise<C.SessionMessage>;
   cancelTask?: Promise<void>;
+  done: Promise<void>;
+  resolveDone: () => void;
   message?: C.SessionMessage;
   usageBeforeTurn?: C.TokenUsageSummary;
   error?: string;
@@ -62,6 +70,7 @@ export interface RuntimeManagerOptions {
   probeModel?: typeof testModelConnectionCompatibility;
   knownSecrets?: readonly string[];
   terminalManager?: TerminalManager;
+  interruptGraceMs?: number;
 }
 
 const now = () => new Date().toISOString();
@@ -132,6 +141,7 @@ export class RuntimeManager {
   private readonly inFlight = new Set<Promise<unknown>>();
   private readonly createTransport: NonNullable<RuntimeManagerOptions["createTransport"]>;
   private readonly probeModel: NonNullable<RuntimeManagerOptions["probeModel"]>;
+  private readonly interruptGraceMs: number;
   private readonly unsubscribeTerminals: () => void;
   private readonly unsubscribeMcpServices: () => void;
   private readonly unsubscribeAgentMaintenance: () => void;
@@ -145,6 +155,7 @@ export class RuntimeManager {
     this.knownSecrets = new Set([...this.secrets.getAllKnownSecrets(), ...(options.knownSecrets ?? [])]);
     this.createTransport = options.createTransport ?? (type => type === "codex" ? new CodexTransport() : new ClaudeTransport());
     this.probeModel = options.probeModel ?? testModelConnectionCompatibility;
+    this.interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_CONFIRMATION_TIMEOUT_MS;
     this.store = new SqliteStore(this.hoaHome);
     try {
       this.store.recoverInterruptedStateOnStartup();
@@ -329,17 +340,37 @@ export class RuntimeManager {
     const authScheme = input.authScheme ?? current?.authScheme ?? (protocol === "anthropic-messages" ? "api-key" : "bearer");
     const contextWindow = input.contextWindow ?? current?.contextWindow ?? 0;
     if (!Number.isSafeInteger(contextWindow) || contextWindow < 0) invalid("Invalid context window");
-    const supportsReasoning = input.supportsReasoning ?? current?.supportsReasoning ?? false;
+    const autoSupportsReasoning = resolveModelReasoningProfile({
+      agentType: protocol === "openai-responses" ? "codex" : "claude-code",
+      modelId,
+      baseUrl,
+    }).supportsReasoning;
+    const supportsReasoning = input.supportsReasoning ?? current?.supportsReasoning ?? autoSupportsReasoning;
+    const rawEfforts = input.supportedReasoningEfforts === undefined
+      ? current?.capabilities.supportedReasoningEfforts
+      : input.supportedReasoningEfforts === null
+        ? undefined
+        : [...new Set(input.supportedReasoningEfforts)];
+    if (rawEfforts !== undefined && rawEfforts.length === 0) {
+      invalid("Supported reasoning efforts cannot be empty");
+    }
+    const defaultReasoningEffort = input.defaultReasoningEffort === undefined
+      ? current?.capabilities.defaultReasoningEffort
+      : input.defaultReasoningEffort ?? undefined;
     const key = input.apiKey === undefined ? undefined : text(input.apiKey, "API key");
     this.checkPublicConfig([baseUrl, name, modelId], key === undefined ? [] : [key]);
     const timestamp = now();
     const secretRef = key === undefined && current ? current.secretRef : randomUUID();
     const unchanged = current && current.baseUrl === baseUrl && current.protocol === protocol && current.modelId === modelId
       && current.authScheme === authScheme && current.secretRef === secretRef;
-    const capabilities = {
+    const capabilities: C.ModelCapabilities = {
       ...(unchanged ? current.capabilities : { streaming: false, toolCalling: false }),
       reasoning: supportsReasoning, contextWindow,
+      ...(rawEfforts ? { supportedReasoningEfforts: rawEfforts } : { supportedReasoningEfforts: undefined }),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : { defaultReasoningEffort: undefined }),
     };
+    if (!rawEfforts) delete capabilities.supportedReasoningEfforts;
+    if (!defaultReasoningEffort) delete capabilities.defaultReasoningEffort;
     if (key !== undefined) this.setSecret(secretRef, key);
     let saved: C.ModelConnection;
     try {
@@ -376,11 +407,15 @@ export class RuntimeManager {
       ok: false, agentType, protocol: model.protocol, streamingOk: false, toolCallOk: false, toolResultOk: false,
       latencyMs: 0, warnings: [],
     };
+    const probeProfile = this.reasoningProfileFor(agentType, model);
+    const probeEffort =
+      probeProfile.supportsReasoning && probeProfile.efforts.length > 0 ? probeProfile.efforts[0]! : null;
     let result: C.TestModelConnectionResult;
     try {
       result = apiKey ? await this.probeModel({
         agentType, modelConnection: model, apiKey, knownSecrets: this.knownSecrets,
         binaryPath: findAgentBinary(agentType) ?? undefined,
+        reasoningEffort: probeEffort,
       }) : { ...empty, error: "No API key is configured for this model connection" };
     } catch (error) {
       result = { ...empty, error: this.safeError(error).message };
@@ -725,6 +760,17 @@ export class RuntimeManager {
     return session;
   }
 
+  private reasoningProfileFor(agentType: C.AgentType, model: C.ModelConnection | null): C.ReasoningEffortProfile {
+    return resolveModelReasoningProfile({
+      agentType,
+      modelId: model?.modelId,
+      baseUrl: model?.baseUrl,
+      supportsReasoning: model?.supportsReasoning,
+      supportedReasoningEfforts: model?.capabilities.supportedReasoningEfforts,
+      defaultReasoningEffort: model?.capabilities.defaultReasoningEffort,
+    });
+  }
+
   private buildSession(input: C.CreateSessionInput): C.Session {
     const workspace = this.requireWorkspace(input.workspaceId);
     this.ensureWorkspaceAvailable(workspace);
@@ -735,11 +781,23 @@ export class RuntimeManager {
     const agentType = input.agentType ?? workspace.defaultAgentType;
     const modelConnectionId = input.modelConnectionId === undefined ? workspace.defaultModelConnectionId : input.modelConnectionId;
     const model = modelConnectionId === null ? null : this.compatibleModel(agentType, modelConnectionId);
+    const profile = this.reasoningProfileFor(agentType, model);
+    const inheritsWorkspaceModel =
+      input.modelConnectionId === undefined || modelConnectionId === workspace.defaultModelConnectionId;
+    const requestedEffort =
+      input.reasoningEffort !== undefined
+        ? input.reasoningEffort
+        : inheritsWorkspaceModel && profile.efforts.includes(workspace.defaultReasoningEffort)
+          ? workspace.defaultReasoningEffort
+          : model
+            ? profile.defaultEffort
+            : workspace.defaultReasoningEffort;
+    const reasoningEffort = normalizeReasoningEffort(requestedEffort, profile);
     const timestamp = now();
     return {
       id, workspaceId: workspace.id, title: this.redact(text(input.title ?? "New session", "Session title")),
       parentSessionId: input.parentSessionId, isSideChat: input.isSideChat,
-      agentType, modelConnectionId, reasoningEffort: input.reasoningEffort ?? workspace.defaultReasoningEffort,
+      agentType, modelConnectionId, reasoningEffort,
       approvalMode: input.approvalMode ?? workspace.defaultApprovalMode, status: "idle", nativeSessionId: null,
       pendingConfig: null, hasUnread: false, interruptedOnRestart: false, lastError: null, tokenUsage: emptyUsage(),
       runtime: { processActive: false, pid: null, processGeneration: 0, isolatedConfigDir: null,
@@ -1069,8 +1127,22 @@ export class RuntimeManager {
     this.ensureWorkspaceAvailable(this.requireWorkspace(session.workspaceId));
     if (this.deletingSessions.has(id)) throw new ServerError(409, "SESSION_CLOSING", "The session is being deleted");
     const state = this.store.getSessionState(id);
-    const config = sessionConfig(session, state, input);
-    const target = provider(config.modelConnectionId === null ? null : this.compatibleModel(config.agentType, config.modelConnectionId));
+    const rawConfig = sessionConfig(session, state, input);
+    const targetModel = rawConfig.modelConnectionId === null ? null : this.compatibleModel(rawConfig.agentType, rawConfig.modelConnectionId);
+    const profile = this.reasoningProfileFor(rawConfig.agentType, targetModel);
+    const modelOrAgentChanged =
+      rawConfig.agentType !== session.agentType || rawConfig.modelConnectionId !== session.modelConnectionId;
+    const effortCandidate =
+      input.reasoningEffort !== undefined
+        ? input.reasoningEffort
+        : modelOrAgentChanged && !profile.efforts.includes(rawConfig.reasoningEffort)
+          ? profile.defaultEffort
+          : rawConfig.reasoningEffort;
+    const config: SessionConfig = {
+      ...rawConfig,
+      reasoningEffort: normalizeReasoningEffort(effortCandidate, profile),
+    };
+    const target = provider(targetModel);
     const changed = this.providerChange(session, state, target);
     const confirmed = input.confirmProviderChange === true ||
       (session.pendingConfig?.providerChangeConfirmed === true && isDeepStrictEqual(state.pendingProvider, target));
@@ -1257,15 +1329,20 @@ export class RuntimeManager {
     const binaryPath = findAgentBinary(session.agentType) ?? undefined;
     const { name, baseUrl, modelId, protocol, authScheme } = model;
     const modelConnection = { name, baseUrl, modelId, protocol, authScheme };
+    const profile = this.reasoningProfileFor(session.agentType, model);
+    const effectiveEffort =
+      profile.supportsReasoning && profile.efforts.length > 0
+        ? normalizeReasoningEffort(session.reasoningEffort, profile)
+        : undefined;
     const signature = JSON.stringify([
-      session.agentType, model.id, model.secretRef, modelConnection, session.reasoningEffort, session.approvalMode,
+      session.agentType, model.id, model.secretRef, modelConnection, effectiveEffort ?? null, session.approvalMode,
       workspace.rootPath, systemPrompt, workspace.envVars, binaryPath, allowUnauthorizedProjectMcp,
       servers.map(({ id, name, transport, command, args, url, env, secretEnvRefs, serviceConfig }) =>
         [id, name, transport, command, args, url, env, secretEnvRefs, serviceConfig]),
     ]);
     return { model, servers, signature, config: {
       hoaHome: this.hoaHome, workspaceId: workspace.id, workspaceRoot: workspace.rootPath, sessionId: session.id,
-      modelConnection, apiKey, reasoningEffort: session.reasoningEffort, approvalMode: session.approvalMode,
+      modelConnection, apiKey, ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}), approvalMode: session.approvalMode,
       mcpServers, systemPrompt, envVars: workspace.envVars, nativeSessionId: session.nativeSessionId,
       allowUnauthorizedProjectMcp, knownSecrets: this.knownSecrets, binaryPath,
     } };
@@ -1273,7 +1350,14 @@ export class RuntimeManager {
 
   private async ensureRuntime(session: C.Session, plan: LaunchPlan, turn: Turn): Promise<RuntimeEntry> {
     const current = this.runtimes.get(session.id);
-    if (current?.signature === plan.signature && !current.stopping && current.transport.getPid()) return current;
+    const transition = decideSessionTransition({
+      currentAgentType: current ? session.runtime.activeAgentType : session.agentType,
+      targetAgentType: session.agentType,
+      providerChanged: false,
+      runtimeAlive: Boolean(current && !current.stopping && current.transport.getPid()),
+      signatureMatches: current?.signature === plan.signature,
+    });
+    if (transition.type === "reuse" && current) return current;
     if (current) await this.stopRuntime(session.id);
     this.checkTurn(turn);
     const transport = this.createTransport(session.agentType);
@@ -1302,7 +1386,12 @@ export class RuntimeManager {
   }
 
   private releaseTurn(id: string): void {
-    if (this.turns.delete(id)) this.emitActiveTurnCount();
+    const turn = this.turns.get(id);
+    if (turn) {
+      turn.resolveDone();
+      this.turns.delete(id);
+      this.emitActiveTurnCount();
+    }
   }
 
   private checkTurn(turn: Turn): void {
@@ -1333,7 +1422,9 @@ export class RuntimeManager {
     text(input.content, "Message");
     const agentType = session.pendingConfig?.agentType ?? session.agentType;
     this.ensureAgentReady(agentType);
-    const turn: Turn = { workspaceId: workspace.id, agentType, started: false, cancelled: false };
+    let resolveDone!: () => void;
+    const done = new Promise<void>(resolve => { resolveDone = resolve; });
+    const turn: Turn = { workspaceId: workspace.id, agentType, started: false, cancelled: false, done, resolveDone };
     this.turns.set(id, turn);
     turn.delivery = Promise.resolve().then(() => this.deliverMessage(id, workspace, input, turn));
     this.emitActiveTurnCount();
@@ -1433,7 +1524,7 @@ export class RuntimeManager {
         label: "正在思考…",
       });
       this.checkTurn(turn);
-      await entry.transport.sendTurn(input.content, session.reasoningEffort);
+      await entry.transport.sendTurn(input.content, plan.config.reasoningEffort);
       return user;
     } catch (error) {
       if (turn.cancelled) {
@@ -1642,8 +1733,13 @@ export class RuntimeManager {
       ...(outcome === "completed" && turn.rawThinking !== undefined ? { thinking: this.redact(turn.rawThinking) } : {}),
       status: outcome, toolCalls: interruptTools(turn.message), updatedAt: timestamp,
     };
-    const resetNative = outcome === "interrupted" || (outcome === "error" &&
-      message.toolCalls.some((tool, index) => tool !== turn.message?.toolCalls[index]));
+    // Enforce T3 Code's context-preservation invariant: user interrupts (Stop / Promote) never wipe nativeSessionId.
+    const runtimeAlive = Boolean(this.runtimes.get(id)?.transport.getPid());
+    const resetNative = shouldResetNativeSessionOnFinish({
+      outcome,
+      runtimeAlive,
+      hadTruncatedToolCall: message.toolCalls.some((tool, index) => tool !== turn.message?.toolCalls[index]),
+    });
     const updated: C.Session = {
       ...session, status: outcome === "completed" ? "completed_unread" : outcome === "interrupted" ? "idle" : "error",
       hasUnread: outcome === "completed", lastError: outcome === "error" ? this.redact(error ?? "Agent turn failed") : null,
@@ -1655,6 +1751,7 @@ export class RuntimeManager {
       return this.saveExpiredApprovals(id, !turn.cancelled);
     });
     turn.outcome = outcome;
+    turn.resolveDone();
     if (!turn.cancelled && turn.deliverySettled) this.releaseTurn(id);
     if (resetNative) {
       const entry = this.runtimes.get(id);
@@ -1772,7 +1869,7 @@ export class RuntimeManager {
     return this.track(this.cancelTurn(id));
   }
 
-  private cancelTurn(id: string): Promise<void> {
+  private cancelTurn(id: string, options?: { stopProcess?: boolean }): Promise<void> {
     this.cancelQueuedDrain(id);
     const turn = this.turns.get(id);
     if (!turn) {
@@ -1780,16 +1877,28 @@ export class RuntimeManager {
       return Promise.resolve();
     }
     if (turn.cancelTask) return turn.cancelTask;
+    const stopProcess = options?.stopProcess === true;
     turn.cancelled = true;
     const entry = this.runtimes.get(id);
     this.expireApprovals(id);
     turn.cancelTask = (async () => {
       try {
-        if (turn.started) await entry?.transport.interrupt().catch(() => {});
-        await this.stopRuntime(id);
+        if (turn.started && entry) {
+          await interruptTurnAndAwaitSettled({
+            transport: entry.transport,
+            isStopping: () => Boolean(entry.stopping),
+            awaitTurnSettled: turn.done,
+            timeoutMs: this.interruptGraceMs,
+            stopProcess,
+            stopRuntime: () => this.stopRuntime(id),
+          });
+        } else {
+          await this.stopRuntime(id);
+        }
         await turn.delivery?.catch(() => {});
       } finally {
         if (this.store.getMessage(turn.message?.id ?? "")?.status === "streaming") this.finishTurn(id, turn, "interrupted");
+        turn.resolveDone();
         if (this.turns.get(id) === turn) this.releaseTurn(id);
       }
     })();
@@ -1797,7 +1906,7 @@ export class RuntimeManager {
   }
 
   private async stopSession(id: string): Promise<void> {
-    await this.cancelTurn(id);
+    await this.cancelTurn(id, { stopProcess: true });
     await this.stopRuntime(id);
   }
 

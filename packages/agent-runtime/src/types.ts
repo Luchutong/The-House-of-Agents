@@ -20,7 +20,7 @@ export interface AgentLaunchConfig {
   sessionId: string;
   modelConnection: Pick<ModelConnection, "name" | "baseUrl" | "modelId" | "protocol" | "authScheme">;
   apiKey: string;
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort?: ReasoningEffort;
   approvalMode: ApprovalMode;
   mcpServers?: readonly AuthorizedMcpServer[];
   systemPrompt?: string;
@@ -62,6 +62,7 @@ export type NormalizedAgentEvent =
 export interface AgentTransport {
   start(config: AgentLaunchConfig): Promise<void>;
   sendTurn(text: string, effort?: ReasoningEffort): Promise<void>;
+  steerTurn?(text: string): Promise<void>;
   interrupt(): Promise<void>;
   resolveApproval(id: NativeRequestId, decision: ResolveApprovalInput["decision"], reason?: string): Promise<void>;
   getMcpStatus(): Promise<DiscoveredMcpServer[]>;

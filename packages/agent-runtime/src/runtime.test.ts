@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  buildMcpVerificationReport, buildSafeChildEnv, detectOverlappingWorkspaces, ensureWorkspaceRuntimeDirs, redactSecrets,
-  scanProjectAutoDiscovery, SecretStore, TerminalManager, testModelConnectionCompatibility,
+  buildMcpVerificationReport, buildSafeChildEnv, claudeHistoryEndsOnFailedRequest, claudeMessagesBeforeTrailingAborts,
+  claudeResumeSessionAt, detectOverlappingWorkspaces, ensureWorkspaceRuntimeDirs, redactSecrets,
+  resolveClaudeResumeOptions, scanProjectAutoDiscovery, SecretStore, TerminalManager, testModelConnectionCompatibility,
 } from "./index.js";
 
 let root: string;
@@ -206,5 +207,68 @@ describe("TerminalManager", () => {
     } finally {
       await terminals.disposeAll();
     }
+  });
+});
+
+describe("Claude transcript resume helpers (ported from T3 Code)", () => {
+  it("strips trailing interrupt markers and rejected tool results to compute resumeSessionAt", () => {
+    const messages = [
+      { type: "user", uuid: "u1", message: { content: "clone repo" } },
+      { type: "assistant", uuid: "a1", message: { content: [{ type: "tool_use", id: "t1", name: "Bash" }] } },
+      {
+        type: "user",
+        uuid: "u2",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "t1",
+              is_error: true,
+              content: "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "u3",
+        message: { content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] },
+      },
+    ];
+    expect(claudeMessagesBeforeTrailingAborts(messages)).toBe(2);
+    expect(claudeResumeSessionAt(messages)).toBe("a1");
+    expect(claudeHistoryEndsOnFailedRequest(messages)).toBe(false);
+  });
+
+  it("reads transcripts from isolated CLAUDE_CONFIG_DIR and detects synthetic failed requests", () => {
+    const projectDir = join(root, "projects", "-tmp-demo");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "sess-1.jsonl"),
+      [
+        JSON.stringify({ type: "user", uuid: "u1", message: { content: "hi" } }),
+        JSON.stringify({ type: "assistant", uuid: "a1", message: { content: [{ type: "text", text: "ok" }] } }),
+        JSON.stringify({ type: "user", uuid: "u2", message: { content: "[Request interrupted by user]" } }),
+      ].join("\n"),
+    );
+    expect(resolveClaudeResumeOptions(root, "sess-1")).toEqual({
+      resumeSessionAt: "a1",
+      endsOnFailedRequest: false,
+    });
+
+    writeFileSync(
+      join(projectDir, "sess-failed.jsonl"),
+      [
+        JSON.stringify({ type: "user", uuid: "u1", message: { content: "hi" } }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-err",
+          message: { model: "<synthetic>", content: [{ type: "text", text: "API Error" }] },
+        }),
+      ].join("\n"),
+    );
+    expect(resolveClaudeResumeOptions(root, "sess-failed")).toEqual({
+      endsOnFailedRequest: true,
+    });
   });
 });

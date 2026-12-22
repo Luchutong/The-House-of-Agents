@@ -1,5 +1,6 @@
 import { TerminalManager, buildMcpVerificationReport } from "@hoa/agent-runtime";
 import type { AgentLaunchConfig, AgentTransport, NativeRequestId, NormalizedAgentEvent } from "@hoa/agent-runtime";
+import { normalizeReasoningEffort, resolveModelReasoningProfile } from "@hoa/contracts";
 import type * as C from "@hoa/contracts";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,6 +18,7 @@ import { listWorkspaceFiles, readWorkspaceFileContent, searchWorkspaceFiles } fr
 import { createHttpServer, createRequestHandler } from "./httpServer.js";
 import { detectLocalMcpProject, McpServiceManager } from "./mcpServiceManager.js";
 import { RuntimeManager, type RuntimeManagerOptions } from "./runtimeManager.js";
+import { decideSessionTransition, shouldResetNativeSessionOnFinish } from "./sessionTransitionPolicy.js";
 import { discoverSkills } from "./skillScanner.js";
 
 let dir: string;
@@ -45,6 +47,7 @@ class MockAgent implements AgentTransport {
   discovered: C.DiscoveredMcpServer[] = [];
   startFailureReport?: C.McpVerificationReport;
   beforeSend?: () => Promise<void>;
+  autoCompleteInterrupt = true;
   private listeners = new Set<(event: NormalizedAgentEvent) => void>();
 
   constructor(readonly pid: number) {}
@@ -59,7 +62,12 @@ class MockAgent implements AgentTransport {
     }
   }
   async sendTurn(text: string) { this.sent.push(text); await this.beforeSend?.(); }
-  async interrupt() { this.interrupts++; }
+  async interrupt() {
+    this.interrupts++;
+    if (this.autoCompleteInterrupt && this.active) {
+      this.emit({ type: "turn_completed", status: "interrupted" });
+    }
+  }
   async stop() {
     this.stops++;
     this.active = false;
@@ -119,6 +127,7 @@ function setup(options: RuntimeManagerOptions = {}) {
   const agents: MockAgent[] = [];
   const runtime = new RuntimeManager({
     hoaHome: join(dir, "hoa"),
+    interruptGraceMs: 50,
     createTransport: () => {
       const agent = new MockAgent(1000 + agents.length);
       agents.push(agent);
@@ -724,19 +733,66 @@ describe("RuntimeManager follow-up queue", () => {
     }
   });
 
-  it("interrupts the current turn to promote a selected follow-up immediately", async () => {
+  it("interrupts the current turn in place to promote a follow-up without restarting or losing context", async () => {
     const { runtime, session, agents } = setup();
     await runtime.sendMessage(session.id, { content: "Active" });
+    const initialNativeId = runtime.getSession(session.id).session.nativeSessionId;
+    expect(initialNativeId).toBe("thread-1000");
     const first = await runtime.queueMessage(session.id, { content: "First queued" });
     const second = await runtime.queueMessage(session.id, { content: "Promote me" });
     await expect(runtime.promoteQueuedMessage(session.id, second.id)).resolves.toMatchObject({ content: "Promote me", role: "user" });
+    expect(agents).toHaveLength(1);
     expect(agents[0]?.interrupts).toBe(1);
-    expect(agents[1]?.sent).toEqual(["Promote me"]);
-    expect(runtime.getSession(session.id)).toMatchObject({ queuedMessages: [first], messages: expect.arrayContaining([
-      expect.objectContaining({ role: "assistant", status: "interrupted" }),
-    ]) });
-    agents[1]!.complete();
-    await vi.waitFor(() => expect(agents[1]?.sent).toEqual(["Promote me", "First queued"]));
+    expect(agents[0]?.stops).toBe(0);
+    expect(agents[0]?.sent).toEqual(["Active", "Promote me"]);
+    expect(runtime.getSession(session.id)).toMatchObject({
+      session: { nativeSessionId: initialNativeId },
+      queuedMessages: [first],
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: "assistant", status: "interrupted" }),
+      ]),
+    });
+    agents[0]!.complete();
+    await vi.waitFor(() => expect(agents[0]?.sent).toEqual(["Active", "Promote me", "First queued"]));
+  });
+
+  it("falls back to restarting on a hung interrupt while preserving nativeSessionId to resume context", async () => {
+    const { runtime, session, agents } = setup();
+    await runtime.sendMessage(session.id, { content: "Active" });
+    expect(runtime.getSession(session.id).session.nativeSessionId).toBe("thread-1000");
+    agents[0]!.autoCompleteInterrupt = false;
+    const item = await runtime.queueMessage(session.id, { content: "Promote after hang" });
+    await expect(runtime.promoteQueuedMessage(session.id, item.id)).resolves.toMatchObject({ content: "Promote after hang", role: "user" });
+    expect(agents).toHaveLength(2);
+    expect(agents[0]?.interrupts).toBe(1);
+    expect(agents[0]?.stops).toBe(1);
+    expect(agents[1]?.config?.nativeSessionId).toBe("thread-1000");
+    expect(agents[1]?.sent).toEqual(["Promote after hang"]);
+    expect(runtime.getSession(session.id).session.nativeSessionId).toBe("thread-1000");
+  });
+
+  it("enforces T3-style session transition policy and context-preservation invariants", () => {
+    expect(decideSessionTransition({
+      currentAgentType: "claude-code", targetAgentType: "claude-code",
+      providerChanged: false, runtimeAlive: true, signatureMatches: true,
+    })).toEqual({ type: "reuse" });
+    expect(decideSessionTransition({
+      currentAgentType: "claude-code", targetAgentType: "claude-code",
+      providerChanged: false, runtimeAlive: true, signatureMatches: false,
+    })).toEqual({ type: "restart_and_resume" });
+    expect(decideSessionTransition({
+      currentAgentType: "claude-code", targetAgentType: "codex",
+      providerChanged: false, runtimeAlive: true, signatureMatches: false,
+    })).toEqual({ type: "create_fresh", reason: "agent_changed" });
+    expect(shouldResetNativeSessionOnFinish({
+      outcome: "interrupted", runtimeAlive: true, hadTruncatedToolCall: true,
+    })).toBe(false);
+    expect(shouldResetNativeSessionOnFinish({
+      outcome: "interrupted", runtimeAlive: false, hadTruncatedToolCall: true,
+    })).toBe(false);
+    expect(shouldResetNativeSessionOnFinish({
+      outcome: "error", runtimeAlive: false, hadTruncatedToolCall: true,
+    })).toBe(true);
   });
 
   it("keeps an unsent promoted item queued when Stop races with the old turn's interruption", async () => {
@@ -1378,5 +1434,83 @@ describe("HTTP request handler", () => {
     } finally {
       await http.close();
     }
+  });
+
+  it("resolves official per-model reasoning effort profiles and normalizes across model switches", async () => {
+    expect(resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "deepseek-flash[1m]", baseUrl: "https://api.deepseek.com/anthropic",
+    })).toMatchObject({ id: "deepseek", efforts: ["low", "high", "max"], defaultEffort: "high" });
+    expect(resolveModelReasoningProfile({
+      agentType: "codex", modelId: "deepseek-reasoner", baseUrl: "https://api.deepseek.com/v1",
+    })).toMatchObject({ id: "deepseek", efforts: ["none", "low", "high", "max"], defaultEffort: "high" });
+    expect(resolveModelReasoningProfile({
+      agentType: "codex", modelId: "o4-mini", baseUrl: "https://api.openai.com/v1",
+    })).toMatchObject({ efforts: ["low", "medium", "high"], defaultEffort: "medium" });
+    expect(resolveModelReasoningProfile({
+      agentType: "codex", modelId: "gpt-5.2-codex", baseUrl: "https://api.openai.com/v1",
+    })).toMatchObject({ efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium" });
+    expect(resolveModelReasoningProfile({
+      agentType: "codex", modelId: "gpt-6-luna", baseUrl: "https://api.openai.com/v1",
+    })).toMatchObject({ efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" });
+    expect(resolveModelReasoningProfile({
+      agentType: "codex", modelId: "gpt-5.2-codex", baseUrl: "https://api.openai.com/v1",
+      defaultReasoningEffort: "high",
+    })).toMatchObject({ efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" });
+    expect(resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "kimi-k3.1-pro[1m]", baseUrl: "https://api.moonshot.cn/anthropic",
+    })).toMatchObject({ id: "kimi-k3", efforts: ["low", "high", "max"], defaultEffort: "max" });
+    expect(resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "claude-opus-4-6", baseUrl: "https://api.anthropic.com",
+    })).toMatchObject({ id: "claude-4.6", efforts: ["low", "medium", "high", "max"], defaultEffort: "high" });
+    expect(resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "doubao-seed-code", baseUrl: "https://ark.cn-beijing.volces.com/api/coding",
+    })).toMatchObject({ efforts: ["low", "medium", "high"], defaultEffort: "high" });
+    expect(resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "qwen2.5-coder:32b", baseUrl: "http://127.0.0.1:11434/v1",
+    })).toMatchObject({ supportsReasoning: false, efforts: [] });
+
+    const deepseekProfile = resolveModelReasoningProfile({
+      agentType: "claude-code", modelId: "deepseek-flash[1m]", baseUrl: "https://api.deepseek.com/anthropic",
+    });
+    expect(normalizeReasoningEffort("medium", deepseekProfile)).toBe("high");
+    expect(normalizeReasoningEffort("xhigh", deepseekProfile)).toBe("high");
+    expect(normalizeReasoningEffort("minimal", deepseekProfile)).toBe("low");
+
+    const { runtime, workspace, agents } = setup();
+    const deepseek = runtime.createModelConnection({
+      name: "DeepSeek", baseUrl: "https://api.deepseek.com/anthropic", protocol: "anthropic-messages",
+      modelId: "deepseek-flash[1m]", authScheme: "bearer", apiKey: "sk-deepseek-test", supportsReasoning: true,
+    });
+    const nonReasoning = runtime.createModelConnection({
+      name: "Plain Model", baseUrl: "https://plain.example.test", protocol: "anthropic-messages",
+      modelId: "plain-model", authScheme: "bearer", apiKey: "sk-plain-test", supportsReasoning: false,
+    });
+    const custom = runtime.createModelConnection({
+      name: "Custom Tier", baseUrl: "https://custom.example.test", protocol: "anthropic-messages",
+      modelId: "custom-model", authScheme: "bearer", apiKey: "sk-custom-test", supportsReasoning: true,
+      supportedReasoningEfforts: ["low", "max"], defaultReasoningEffort: "max",
+    });
+    expect(custom.capabilities.supportedReasoningEfforts).toEqual(["low", "max"]);
+    expect(custom.capabilities.defaultReasoningEffort).toBe("max");
+
+    const dsSession = runtime.createSession({
+      workspaceId: workspace.id, title: "DeepSeek Session", agentType: "claude-code", modelConnectionId: deepseek.id,
+    });
+    expect(dsSession.reasoningEffort).toBe("high");
+
+    const snapped = runtime.switchSessionModel(dsSession.id, { reasoningEffort: "medium" });
+    expect(snapped.reasoningEffort).toBe("high");
+
+    const switchedCustom = runtime.switchSessionModel(dsSession.id, {
+      modelConnectionId: custom.id, confirmProviderChange: true,
+    });
+    expect(switchedCustom.reasoningEffort).toBe("max");
+
+    const plainSession = runtime.createSession({
+      workspaceId: workspace.id, title: "Plain Session", agentType: "claude-code", modelConnectionId: nonReasoning.id,
+    });
+    await runtime.sendMessage(plainSession.id, { content: "hello" });
+    expect(agents.at(-1)?.config?.reasoningEffort).toBeUndefined();
+    agents.at(-1)?.complete();
   });
 });

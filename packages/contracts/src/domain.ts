@@ -20,6 +20,10 @@ export interface ModelCapabilities {
   streaming: boolean;
   toolCalling: boolean;
   reasoning: boolean;
+  /** Optional explicit list of supported reasoning effort levels (overrides auto-detected vendor preset) */
+  supportedReasoningEfforts?: ReasoningEffort[];
+  /** Optional explicit default reasoning effort level */
+  defaultReasoningEffort?: ReasoningEffort;
   contextWindow?: number;
   lastTestedAt?: string;
   lastTestError?: string;
