@@ -303,6 +303,19 @@ export interface FsMkdirResponse {
   path: string;
 }
 
+export interface FsFileContentResponse {
+  path: string;
+  size: number;
+  binary: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+export interface FsRevealInput {
+  path: string;
+  openDirectory?: boolean;
+}
+
 export const API_ROUTES = {
   readiness: "/.well-known/hoa/desktop-readiness",
   health: "/api/health",
@@ -310,6 +323,8 @@ export const API_ROUTES = {
   environment: "/api/environment",
   fsBrowse: "/api/fs/browse",
   fsMkdir: "/api/fs/mkdir",
+  fsFileContent: "/api/fs/file-content",
+  fsReveal: "/api/fs/reveal",
   groups: "/api/groups",
   workspaces: "/api/workspaces",
   sessions: "/api/sessions",

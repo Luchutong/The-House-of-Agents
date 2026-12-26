@@ -1,14 +1,21 @@
 import type {
   FsBrowseResponse,
+  FsFileContentResponse,
   FsMkdirResponse,
   FsShortcut,
   WorkspaceFileContentResponse,
   WorkspaceFileListResponse,
 } from "@hoa/contracts";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { invalid, ServerError } from "./errors.js";
+import { promisify } from "node:util";
+import { isWslEnvironment } from "./envInspector.js";
+import { invalid, missing, ServerError } from "./errors.js";
+
+const execFileAsync = promisify(execFile);
 
 function within(root: string, target: string): boolean {
   const path = relative(root, target);
@@ -118,22 +125,94 @@ export function readWorkspaceFileContent(
 ): WorkspaceFileContentResponse {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) invalid("Invalid file preview size");
   const root = realpathSync.native(rootPath);
-  return withWorkspaceFile(root, relativePath, false, fd => {
-    const info = fstatSync(fd);
-    if (!info.isFile()) invalid("Expected a regular file");
-    const buffer = Buffer.alloc(Math.min(maxBytes, info.size));
-    let bytes = 0;
-    while (bytes < buffer.length) {
-      const n = readSync(fd, buffer, bytes, buffer.length - bytes, null);
-      if (!n) break;
-      bytes += n;
+  return withWorkspaceFile(root, relativePath, false, fd => ({ relativePath, ...readFilePreview(fd, maxBytes) }));
+}
+
+function readFilePreview(fd: number, maxBytes: number): Omit<FsFileContentResponse, "path"> {
+  const info = fstatSync(fd);
+  if (!info.isFile()) invalid("Expected a regular file");
+  const buffer = Buffer.alloc(Math.min(maxBytes, info.size));
+  let bytes = 0;
+  while (bytes < buffer.length) {
+    const n = readSync(fd, buffer, bytes, buffer.length - bytes, null);
+    if (!n) break;
+    bytes += n;
+  }
+  const preview = buffer.subarray(0, bytes);
+  const binary = preview.includes(0);
+  const truncated = fstatSync(fd).size > bytes;
+  return { size: info.size, binary, truncated,
+    content: binary ? "" : new TextDecoder().decode(preview, { stream: truncated }) };
+}
+
+function localPathError(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT") missing("File or directory");
+  if (code === "ENOTDIR" || code === "EISDIR" || code === "EINVAL" || code === "ENAMETOOLONG") invalid("Invalid local path");
+  if (code === "EACCES" || code === "EPERM" || code === "ELOOP") {
+    throw new ServerError(403, "FORBIDDEN", "The requested resource cannot be accessed");
+  }
+  throw error;
+}
+
+function resolveLocalPath(requestedPath: string) {
+  if (typeof requestedPath !== "string" || !requestedPath.trim() || requestedPath.includes("\0")) invalid("Invalid local path");
+  const expanded = requestedPath === "~" ? homedir() : requestedPath.startsWith("~/")
+    ? join(homedir(), requestedPath.slice(2)) : requestedPath;
+  try {
+    const path = realpathSync.native(expanded);
+    return { path, info: statSync(path) };
+  } catch (error) {
+    localPathError(error);
+  }
+}
+
+export function readLocalFileContent(requestedPath: string, maxBytes = 256 * 1024): FsFileContentResponse {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) invalid("Invalid file preview size");
+  const { path, info } = resolveLocalPath(requestedPath);
+  if (!info.isFile()) invalid("Expected a regular file");
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return { path, ...readFilePreview(fd, maxBytes) };
+    } finally {
+      closeSync(fd);
     }
-    const preview = buffer.subarray(0, bytes);
-    const binary = preview.includes(0);
-    const truncated = fstatSync(fd).size > bytes;
-    return { relativePath, size: info.size, binary, truncated,
-      content: binary ? "" : new TextDecoder().decode(preview, { stream: truncated }) };
-  });
+  } catch (error) {
+    localPathError(error);
+  }
+}
+
+export async function revealLocalPath(requestedPath: string, openDirectory = false): Promise<void> {
+  const { path, info } = resolveLocalPath(requestedPath);
+  const isDir = info.isDirectory();
+  let command: string;
+  let args: string[];
+  if (isWslEnvironment()) {
+    const { stdout } = await execFileAsync("wslpath", ["-w", path], { timeout: 5_000 });
+    const winPath = stdout.replace(/\r?\n$/, "");
+    if (!winPath) throw new ServerError(502, "PATH_TRANSLATION_FAILED", "Could not translate the path for Windows Explorer");
+    command = "explorer.exe";
+    args = openDirectory && isDir ? [winPath] : ["/select," + winPath];
+  } else if (process.platform === "linux") {
+    command = "xdg-open";
+    args = [isDir ? path : dirname(path)];
+  } else if (process.platform === "darwin") {
+    command = "open";
+    args = openDirectory && isDir ? [path] : ["-R", path];
+  } else if (process.platform === "win32") {
+    command = "explorer.exe";
+    args = openDirectory && isDir ? [path] : ["/select," + path];
+  } else {
+    throw new ServerError(501, "UNSUPPORTED_PLATFORM", "Revealing local paths is unavailable on this platform");
+  }
+  const child = spawn(command, args, { detached: true, stdio: "ignore" });
+  child.unref();
+  try {
+    await once(child, "spawn");
+  } catch {
+    throw new ServerError(502, "FILE_REVEAL_FAILED", "Could not launch the system file browser");
+  }
 }
 
 function expandLinuxPath(rawPath: string | undefined, home: string): string {

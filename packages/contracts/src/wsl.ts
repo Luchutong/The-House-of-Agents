@@ -35,6 +35,16 @@ export interface DesktopNotificationBadgeRequest {
   dataUrl: string | null;
 }
 
+export interface DesktopRevealPathRequest {
+  path: string;
+  /** When true, open the directory itself in Explorer rather than selecting it in its parent. */
+  openDirectory?: boolean;
+}
+
+export interface DesktopOpenPathRequest {
+  path: string;
+}
+
 export interface DesktopBridgeApi {
   getWslState(): Promise<WslState>;
   setWslBackendEnabled(enabled: boolean): Promise<WslState>;
@@ -47,4 +57,7 @@ export interface DesktopBridgeApi {
   focusWindow?(): Promise<void>;
   requestWindowClose?(): Promise<void>;
   setActiveRunningCount?(count: number): Promise<void>;
+  revealInExplorer?(req: DesktopRevealPathRequest): Promise<void>;
+  openPathInOs?(req: DesktopOpenPathRequest): Promise<void>;
+  openExternal?(url: string): Promise<void>;
 }

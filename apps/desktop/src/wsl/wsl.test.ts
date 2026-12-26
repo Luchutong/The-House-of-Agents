@@ -13,7 +13,7 @@ import {
 import { prepareLocalServerTree } from "./DesktopWslServerTree.js";
 import { createReadinessProof, DesktopWslBackend, findFreeLoopbackPort, verifyReadinessProof } from "./DesktopWslBackend.js";
 import {
-  decodeWslOutput, isWindowsDrivePath, linuxPathToUncPath, normalizeWindowsPathForWslpath,
+  decodeWslOutput, isWindowsDrivePath, linuxPathToUncPath, linuxPathToWindowsHostPath, normalizeWindowsPathForWslpath,
   parseWslDistroList, uncPathToLinuxPath,
 } from "./wslPathParsing.js";
 
@@ -73,6 +73,20 @@ describe("WSL paths and output", () => {
     expect(isWindowsDrivePath(String.raw`\\?\D:\My Folder`)).toBe(true);
     expect(normalizeWindowsPathForWslpath(String.raw`\\?\D:\My Folder`)).toBe("D:/My Folder");
   });
+
+  it("maps Linux home paths and Windows paths to safe host paths", () => {
+    const hostPath = (path: string, homeDir?: string) => linuxPathToWindowsHostPath(path, "Ubuntu", homeDir);
+    expect(hostPath("/home/user/report.md")).toBe("\\\\wsl.localhost\\Ubuntu\\home\\user\\report.md");
+    expect(hostPath("/mnt/d/work/a.py")).toBe("\\\\wsl.localhost\\Ubuntu\\mnt\\d\\work\\a.py");
+    expect(hostPath("~/report.md", "/home/User Folder")).toBe("\\\\wsl.localhost\\Ubuntu\\home\\User Folder\\report.md");
+    expect(hostPath("~", "/home/user")).toBe("\\\\wsl.localhost\\Ubuntu\\home\\user");
+    expect(hostPath("C:/Users/user/report.md")).toBe("C:\\Users\\user\\report.md");
+    expect(hostPath("\\\\wsl.localhost/Ubuntu/home/user")).toBe("\\\\wsl.localhost\\Ubuntu\\home\\user");
+    for (const path of ["/home/user/../other", "/mnt/d/../other", "C:\\Users\\..\\other", "~/../other", "/home/user/\0file"]) {
+      expect(() => hostPath(path, "/home/user")).toThrow("Invalid path");
+    }
+    expect(() => hostPath("~/report.md", "relative/home")).toThrow("Expected an absolute Linux or Windows path");
+  });
 });
 
 function result(stdout = "", stderr = "", exitCode = 0, encoding: BufferEncoding = "utf8") {
@@ -81,7 +95,7 @@ function result(stdout = "", stderr = "", exitCode = 0, encoding: BufferEncoding
 
 const runtimeOutput = (nodeVersion = "v24.16.0") => [
   "Shell startup message\n", "hoa-runtime", "x86_64", "/opt/node/bin/node", nodeVersion,
-  "/home/user/.local/bin/claude", "", "/home/user/Data Folder", "/opt/node/bin:/usr/bin", "",
+  "/home/user/.local/bin/claude", "", "/var/lib/Data Folder", "/home/User Folder", "/opt/node/bin:/usr/bin", "",
 ].join("\0");
 
 describe("WSL environment", () => {
@@ -126,7 +140,8 @@ describe("WSL environment", () => {
     const environment = new DesktopWslEnvironment(run);
     expect(await environment.probeLinuxRuntime("Ubuntu")).toEqual({
       architecture: "x86_64", node: "/opt/node/bin/node", nodeVersion: "v24.16.0", nodeSupported: true,
-      claude: "/home/user/.local/bin/claude", codex: null, hoaHome: "/home/user/Data Folder", path: "/opt/node/bin:/usr/bin",
+      claude: "/home/user/.local/bin/claude", codex: null, hoaHome: "/var/lib/Data Folder",
+      homeDir: "/home/User Folder", path: "/opt/node/bin:/usr/bin",
     });
     expect((await environment.probeLinuxRuntime("Ubuntu")).nodeSupported).toBe(false);
     await expect(environment.probeLinuxRuntime("Ubuntu")).rejects.toThrow("incomplete runtime");
@@ -214,12 +229,19 @@ describe("WSL server tree", () => {
 // Use real subprocess pipes and mock loopback sockets so the suite can also
 // run in CI sandboxes that disallow bind/connect.
 const testServer = `
-  const { readFileSync } = require("node:fs");
-  const line = readFileSync(0, "utf8");
+  const { readSync, writeSync } = require("node:fs");
+  const buffer = Buffer.alloc(4096);
+  let line = "";
+  while (!line.includes("\\n")) {
+    const bytes = readSync(0, buffer);
+    if (!bytes) process.exit(10);
+    line += buffer.toString("utf8", 0, bytes);
+    if (line.length > buffer.length) process.exit(10);
+  }
   if (!line.endsWith("\\n") || line.split("\\n").length !== 2) process.exit(10);
   const { host, port, bootstrapToken, readinessSecret } = JSON.parse(line);
   if (host !== "127.0.0.1" || !/^[a-f0-9]{64}$/.test(bootstrapToken) || bootstrapToken === readinessSecret) process.exit(11);
-  process.stdout.write(JSON.stringify({ port, readinessSecret }) + "\\n");
+  writeSync(1, JSON.stringify({ port, readinessSecret }) + "\\n");
   setInterval(() => {}, 1000);
 `;
 

@@ -240,6 +240,30 @@ export interface SessionActivity {
   updatedAt: string;
 }
 
+export type MessageTimelineSegment =
+  | {
+      id: string;
+      kind: "text";
+      text: string;
+      itemId?: string;
+      createdAt: string;
+      updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: "thinking";
+      text: string;
+      itemId?: string;
+      createdAt: string;
+      updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: "tool";
+      toolCallId: string;
+      createdAt: string;
+    };
+
 export interface SessionMessage {
   id: string;
   sessionId: string;
@@ -247,6 +271,8 @@ export interface SessionMessage {
   content: string;
   thinking?: string;
   toolCalls: ToolCallRecord[];
+  /** Chronological turn segments (text, thinking, tool calls) for T3-style staged timeline rendering */
+  segments?: MessageTimelineSegment[];
   modelConnectionId: string | null;
   modelId: string | null;
   status: "streaming" | "completed" | "interrupted" | "error";
@@ -368,6 +394,8 @@ export interface EnvironmentHealth {
   wslDistroName: string | null;
   nodeVersion: string;
   hoaHome: string;
+  /** Real home directory of the backend Linux user (used for expanding ~/ file links) */
+  homeDir?: string;
   agents: AgentCliInfo[];
   onlineFeaturesDisabled: true;
   checkedAt: string;

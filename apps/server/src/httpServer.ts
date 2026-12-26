@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { invalid, ServerError } from "./errors.js";
-import { browseLinuxDirectory, createLinuxDirectory, resolveContainedPath } from "./fileBrowser.js";
+import { browseLinuxDirectory, createLinuxDirectory, readLocalFileContent, resolveContainedPath, revealLocalPath } from "./fileBrowser.js";
 import type { RuntimeManager } from "./runtimeManager.js";
 
 export interface HttpServerOptions {
@@ -173,7 +173,9 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
       return handler(input, params);
     });
   };
-  const { health, bootstrap, environment, fsBrowse, fsMkdir, groups, workspaces, sessions, models, mcpServers, approvals } = API_ROUTES;
+  const {
+    health, bootstrap, environment, fsBrowse, fsMkdir, fsFileContent, fsReveal, groups, workspaces, sessions, models, mcpServers, approvals,
+  } = API_ROUTES;
   const group = groups + "/:id";
   const workspace = workspaces + "/:id";
   const session = sessions + "/:id";
@@ -190,6 +192,11 @@ function apiRoutes(runtime: RuntimeManager, assertOpen: () => void) {
     browseLinuxDirectory(url.searchParams.get("path") ?? undefined, url.searchParams.get("hidden") === "1"));
   withInput("POST", fsMkdir, object({ parentPath: string, name: string }), data =>
     createLinuxDirectory(data.parentPath, data.name));
+  route("GET", fsFileContent, (_, __, url) => readLocalFileContent(url.searchParams.get("path") ?? ""));
+  withInput("POST", fsReveal, object({ path: string, openDirectory: optional(bool) }), async data => {
+    await revealLocalPath(data.path, data.openDirectory ?? false);
+    return { ok: true };
+  });
   withInput("POST", groups, object({ name: string }), data => runtime.createGroup(data));
   withInput("PATCH", group, object({ name: optional(string), sortOrder: optional(integer), archived: optional(bool) }),
     (data, [id]) => runtime.updateGroup(id!, data));

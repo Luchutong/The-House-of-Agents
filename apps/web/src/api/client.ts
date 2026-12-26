@@ -99,6 +99,10 @@ export class HoaApiClient {
   browseFs = (path = "", hidden = false) =>
     this.request<C.FsBrowseResponse>(`${API_ROUTES.fsBrowse}?path=${id(path)}&hidden=${hidden ? "1" : "0"}`);
   mkdirFs = (input: C.FsMkdirInput) => this.request<C.FsMkdirResponse>(API_ROUTES.fsMkdir, "POST", input);
+  localFileContent = (path: string) =>
+    this.request<C.FsFileContentResponse>(`${API_ROUTES.fsFileContent}?path=${id(path)}`);
+  revealFs = (input: C.FsRevealInput) =>
+    this.request<{ ok: boolean }>(API_ROUTES.fsReveal, "POST", input);
   createGroup = (input: C.CreateGroupInput) => this.request<C.CompetitionGroup>(API_ROUTES.groups, "POST", input);
   updateGroup = (key: string, input: C.UpdateGroupInput) => this.request<C.CompetitionGroup>(API_ROUTES.groups + "/" + id(key), "PATCH", input);
   deleteGroup = (key: string) => this.request<void>(API_ROUTES.groups + "/" + id(key), "DELETE");

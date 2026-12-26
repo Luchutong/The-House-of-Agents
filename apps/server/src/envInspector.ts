@@ -55,15 +55,17 @@ export async function probeAgentCli(agentType: AgentType, hoaHome: string): Prom
   });
 }
 
+export function isWslEnvironment(): boolean {
+  if (process.platform !== "linux") return false;
+  if (process.env.WSL_DISTRO_NAME) return true;
+  try { return /microsoft|wsl/i.test(readFileSync("/proc/version", "utf8")); } catch { return false; }
+}
+
 export async function inspectEnvironmentHealth(hoaHome: string): Promise<EnvironmentHealth> {
   const wslDistroName = process.platform === "linux" ? process.env.WSL_DISTRO_NAME || null : null;
-  let procVersion = "";
-  if (process.platform === "linux") {
-    try { procVersion = readFileSync("/proc/version", "utf8"); } catch { /* WSL_DISTRO_NAME can still identify WSL. */ }
-  }
   return {
-    platform: process.platform, arch: process.arch, isWsl: !!wslDistroName || /microsoft|wsl/i.test(procVersion),
-    wslDistroName, nodeVersion: process.version, hoaHome,
+    platform: process.platform, arch: process.arch, isWsl: isWslEnvironment(),
+    wslDistroName, nodeVersion: process.version, hoaHome, homeDir: homedir(),
     agents: await Promise.all([probeAgentCli("claude-code", hoaHome), probeAgentCli("codex", hoaHome)]),
     onlineFeaturesDisabled: true, checkedAt: new Date().toISOString(),
   };

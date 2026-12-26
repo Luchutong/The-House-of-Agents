@@ -436,6 +436,63 @@
   text-underline-offset: 2px;
 }
 
+.hoa-markdown a.hoa-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-family: var(--font-mono-active);
+  font-size: 0.85em;
+  line-height: 1.35;
+  color: color-mix(in srgb, var(--accent) 88%, var(--foreground));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  padding: 0.05rem 0.38rem;
+  border-radius: 0.38rem;
+  text-decoration: none;
+  vertical-align: baseline;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  cursor: pointer;
+}
+
+.hoa-markdown a.hoa-file-chip:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+  color: var(--accent);
+}
+
+.hoa-markdown a.hoa-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  color: color-mix(in srgb, var(--accent) 92%, var(--foreground));
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 2.5px;
+  cursor: pointer;
+}
+
+.hoa-markdown a.hoa-file-link:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+
+.hoa-markdown .hoa-file-icon {
+  width: 0.88em;
+  height: 0.88em;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.hoa-markdown.hoa-stage-prose {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--foreground) 84%, var(--muted-foreground));
+}
+
+.hoa-markdown.hoa-stage-prose p {
+  margin: 0.3rem 0;
+}
+
 @keyframes status-pulse {
   0%, 40% { opacity: 1; }
   50%, 90% { opacity: 0.45; }

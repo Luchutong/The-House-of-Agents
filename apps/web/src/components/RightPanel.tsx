@@ -6,9 +6,11 @@ import {
   Activity,
   ChevronLeft,
   Copy,
+  ExternalLink,
   FileCode,
   FileText,
   Folder,
+  FolderOpen,
   Maximize2,
   Minimize2,
   Network,
@@ -34,6 +36,7 @@ import type {
 } from "@hoa/contracts";
 import { api } from "../api/client";
 import { cn } from "../lib/cn";
+import { isWindowsAbsolutePath, workspaceRelativePathOf } from "../lib/fileLinks";
 import { agentName, useWorkbench, type RightTab } from "../state";
 import { SideChatPanel } from "./SideChatPanel";
 import { Badge, Button, CopyButton, Switch } from "./ui/primitives";
@@ -46,7 +49,71 @@ const shellSingleQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
 
 type PanelSurface =
   | { id: RightTab; kind: RightTab }
-  | { id: string; kind: "file"; relativePath: string };
+  | {
+      id: string;
+      kind: "file";
+      absolutePath: string;
+      relativePath?: string;
+      targetLine?: number;
+      targetEndLine?: number;
+      focusNonce?: number;
+    };
+
+interface FilePreviewData {
+  displayPath: string;
+  size: number;
+  binary: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+function FileCodeViewer({
+  content,
+  targetLine,
+  targetEndLine,
+  focusNonce,
+}: {
+  content: string;
+  targetLine?: number;
+  targetEndLine?: number;
+  focusNonce?: number;
+}) {
+  const lines = useMemo(() => content.split(/\r?\n/), [content]);
+  const highlightRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!targetLine || !highlightRef.current) return;
+    highlightRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [targetLine, targetEndLine, focusNonce, content]);
+
+  const end = targetLine ? Math.max(targetLine, targetEndLine ?? targetLine) : undefined;
+
+  return (
+    <div className="font-mono-code text-[length:var(--font-size-code,12px)] leading-relaxed text-[var(--foreground)]/90">
+      {lines.map((lineText, idx) => {
+        const lineNum = idx + 1;
+        const isHighlighted = targetLine !== undefined && end !== undefined && lineNum >= targetLine && lineNum <= end;
+        return (
+          <div
+            key={lineNum}
+            ref={lineNum === targetLine ? highlightRef : undefined}
+            className={cn(
+              "flex min-w-0 gap-3 px-2 py-0.5 rounded-xs",
+              isHighlighted && "bg-[#346bf1]/16 border-l-2 border-[var(--accent)] -ml-[2px]",
+            )}
+          >
+            <span className="w-9 shrink-0 select-none text-right text-[11px] tabular-nums text-[var(--muted-foreground)]/60">
+              {lineNum}
+            </span>
+            <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
+              {lineText.length > 0 ? lineText : "\u00a0"}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 const SURFACE_META: Record<
   RightTab,
@@ -67,6 +134,13 @@ function basenameOf(path: string): string {
 export interface RightPanelProps {
   tab: RightTab;
   tabNonce?: number;
+  fileOpenRequest?: {
+    path: string;
+    line?: number;
+    endLine?: number;
+    nonce: number;
+  } | null;
+  onFileOpenHandled?: (nonce: number) => void;
   maximized?: boolean;
   onToggleMaximize?: () => void;
   onClose?: () => void;
@@ -78,6 +152,8 @@ export interface RightPanelProps {
 export function RightPanel({
   tab,
   tabNonce = 0,
+  fileOpenRequest = null,
+  onFileOpenHandled,
   maximized = false,
   onToggleMaximize,
   onClose,
@@ -100,6 +176,8 @@ export function RightPanel({
     select,
     openContextMenu,
     insertIntoComposer,
+    revealInExplorer,
+    openPathInOs,
     runInTerminal,
     setPolicies,
     refresh,
@@ -129,10 +207,11 @@ export function RightPanel({
   // Files state & opened file contents cache
   const [relPath, setRelPath] = useState("");
   const [entries, setEntries] = useState<WorkspaceFileEntry[]>([]);
-  const [openFiles, setOpenFiles] = useState<Record<string, WorkspaceFileContentResponse>>({});
+  const [openFiles, setOpenFiles] = useState<Record<string, FilePreviewData>>({});
   const [loadingFiles, setLoadingFiles] = useState(false);
   const workspaceGenRef = useRef(0);
   const dirReqRef = useRef(0);
+  const handledFileNonceRef = useRef(0);
 
   // Terminal tab state
   const [activeTermId, setActiveTermId] = useState<string | null>(null);
@@ -257,10 +336,10 @@ export function RightPanel({
       return next;
     });
     if (surfaceId.startsWith("file:")) {
-      const rp = surfaceId.slice(5);
+      const key = surfaceId.slice(5);
       setOpenFiles(prev => {
         const next = { ...prev };
-        delete next[rp];
+        delete next[key];
         return next;
       });
     }
@@ -287,7 +366,7 @@ export function RightPanel({
       const removedFiles = prev
         .slice(idx + 1)
         .filter((s): s is Extract<PanelSurface, { kind: "file" }> => s.kind === "file")
-        .map(s => s.relativePath);
+        .map(s => s.absolutePath);
       if (removedFiles.length > 0) {
         setOpenFiles(curr => {
           const updated = { ...curr };
@@ -350,22 +429,86 @@ export function RightPanel({
     }
   };
 
-  const openFileAsTab = async (relativePath: string) => {
-    if (!workspace) return;
+  const openFileAsTab = async (
+    targetPath: string,
+    options?: { isRelative?: boolean; line?: number; endLine?: number },
+  ) => {
     const gen = workspaceGenRef.current;
-    const surfaceId = `file:${relativePath}`;
+    const isWorkspaceRelative =
+      options?.isRelative === true && Boolean(workspace);
+    let resolvedTargetPath = targetPath;
+    if (!isWorkspaceRelative && isWindowsAbsolutePath(targetPath) && window.hoaDesktop?.toLocalBackendPath && api.backendId) {
+      const translated = await window.hoaDesktop
+        .toLocalBackendPath({ backendId: api.backendId, path: targetPath })
+        .catch(() => null);
+      if (translated) resolvedTargetPath = translated;
+    }
+    const derivedRel =
+      isWorkspaceRelative
+        ? resolvedTargetPath
+        : workspace
+          ? workspaceRelativePathOf(resolvedTargetPath, workspace.rootPath)
+          : null;
+    const absolutePath =
+      isWorkspaceRelative && workspace
+        ? `${workspace.rootPath.replace(/\/+$/, "")}/${resolvedTargetPath.replace(/^\/+/, "")}`
+        : resolvedTargetPath;
+    const surfaceId = `file:${absolutePath}`;
+
     try {
-      const res = await api.fileContent(workspace.id, relativePath);
+      let preview: FilePreviewData;
+      if (workspace && derivedRel !== null && derivedRel !== "") {
+        const res: WorkspaceFileContentResponse = await api.fileContent(workspace.id, derivedRel);
+        preview = {
+          displayPath: res.relativePath,
+          size: res.size,
+          binary: res.binary,
+          truncated: res.truncated,
+          content: res.content,
+        };
+      } else {
+        const res = await api.localFileContent(absolutePath);
+        preview = {
+          displayPath: res.path,
+          size: res.size,
+          binary: res.binary,
+          truncated: res.truncated,
+          content: res.content,
+        };
+      }
       if (workspaceGenRef.current !== gen) return;
-      setOpenFiles(prev => ({ ...prev, [relativePath]: res }));
-      setSurfaces(prev =>
-        prev.some(s => s.id === surfaceId) ? prev : [...prev, { id: surfaceId, kind: "file", relativePath }],
-      );
+      const focusNonce = Date.now();
+      setOpenFiles(prev => ({ ...prev, [absolutePath]: preview }));
+      setSurfaces(prev => {
+        const nextSurface: PanelSurface = {
+          id: surfaceId,
+          kind: "file",
+          absolutePath,
+          ...(derivedRel ? { relativePath: derivedRel } : {}),
+          ...(options?.line !== undefined ? { targetLine: options.line } : {}),
+          ...(options?.endLine !== undefined ? { targetEndLine: options.endLine } : {}),
+          focusNonce,
+        };
+        return prev.some(s => s.id === surfaceId)
+          ? prev.map(s => (s.id === surfaceId ? nextSurface : s))
+          : [...prev, nextSurface];
+      });
       setActiveSurfaceId(surfaceId);
     } catch (err) {
       if (workspaceGenRef.current === gen) report(err);
     }
   };
+
+  // React to external file-open requests (e.g. clicking a Markdown artifact hyperlink)
+  useEffect(() => {
+    if (!fileOpenRequest || fileOpenRequest.nonce === handledFileNonceRef.current) return;
+    handledFileNonceRef.current = fileOpenRequest.nonce;
+    onFileOpenHandled?.(fileOpenRequest.nonce);
+    void openFileAsTab(fileOpenRequest.path, {
+      line: fileOpenRequest.line,
+      endLine: fileOpenRequest.endLine,
+    });
+  }, [fileOpenRequest, onFileOpenHandled]);
 
   const parentPath = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
 
@@ -445,8 +588,28 @@ export function RightPanel({
         id: "open",
         label: entry.isDirectory ? "进入目录" : "在新标签中打开预览",
         icon: entry.isDirectory ? Folder : FileText,
-        onSelect: () => (entry.isDirectory ? navigateDir(entry.relativePath) : openFileAsTab(entry.relativePath)),
+        onSelect: () =>
+          entry.isDirectory
+            ? navigateDir(entry.relativePath)
+            : openFileAsTab(entry.relativePath, { isRelative: true }),
       },
+      {
+        id: "reveal-explorer",
+        label: entry.isDirectory ? "在资源管理器中打开目录" : "在资源管理器中显示",
+        icon: FolderOpen,
+        onSelect: () => void revealInExplorer(absPath, { openDirectory: entry.isDirectory }),
+      },
+      ...(window.hoaDesktop?.openPathInOs
+        ? [
+            {
+              id: "open-os",
+              label: "使用系统默认程序打开",
+              icon: ExternalLink,
+              onSelect: () => void openPathInOs(absPath),
+            },
+          ]
+        : []),
+      { type: "separator", id: "sep-actions" },
       {
         id: "insert-mention",
         label: "引用 @路径 到输入框",
@@ -521,7 +684,7 @@ export function RightPanel({
             const isFile = surface.kind === "file";
             const meta = isFile ? null : SURFACE_META[surface.kind];
             const Icon = isFile ? FileCode : meta!.icon;
-            const title = isFile ? basenameOf(surface.relativePath) : meta!.label;
+            const title = isFile ? basenameOf(surface.relativePath ?? surface.absolutePath) : meta!.label;
             const badgeCount =
               surface.kind === "terminal"
                 ? workspaceTerminals.length
@@ -568,17 +731,37 @@ export function RightPanel({
                       ? [
                           { type: "separator" as const, id: "sep-file" },
                           {
-                            id: "copy-file-path",
-                            label: "复制相对路径",
-                            icon: Copy,
-                            onSelect: () => copyText(surface.relativePath),
+                            id: "reveal-file-tab",
+                            label: "在资源管理器中显示",
+                            icon: FolderOpen,
+                            onSelect: () => void revealInExplorer(surface.absolutePath),
                           },
+                          ...(window.hoaDesktop?.openPathInOs
+                            ? [
+                                {
+                                  id: "open-file-os",
+                                  label: "使用系统默认程序打开",
+                                  icon: ExternalLink,
+                                  onSelect: () => void openPathInOs(surface.absolutePath),
+                                },
+                              ]
+                            : []),
                           {
-                            id: "insert-file-mention",
-                            label: "引用 @路径 到输入框",
-                            icon: FileCode,
-                            onSelect: () => insertIntoComposer(`@${surface.relativePath} `),
+                            id: "copy-file-path",
+                            label: surface.relativePath ? "复制相对路径" : "复制完整路径",
+                            icon: Copy,
+                            onSelect: () => copyText(surface.relativePath ?? surface.absolutePath),
                           },
+                          ...(surface.relativePath
+                            ? [
+                                {
+                                  id: "insert-file-mention",
+                                  label: "引用 @路径 到输入框",
+                                  icon: FileCode,
+                                  onSelect: () => insertIntoComposer(`@${surface.relativePath} `),
+                                },
+                              ]
+                            : []),
                         ]
                       : []),
                   ])
@@ -613,7 +796,7 @@ export function RightPanel({
                   type="button"
                   role="tab"
                   aria-selected={isActive}
-                  title={isFile ? surface.relativePath : meta?.description}
+                  title={isFile ? (surface.relativePath ?? surface.absolutePath) : meta?.description}
                   onClick={() => {
                     setActiveSurfaceId(surface.id);
                     if (!isFile) onTabChange(surface.kind);
@@ -733,45 +916,97 @@ export function RightPanel({
       ) : activeSurface.kind === "file" ? (
         /* Dedicated File Viewer Tab */
         (() => {
-          const preview = openFiles[activeSurface.relativePath];
+          const preview = openFiles[activeSurface.absolutePath];
           return (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
               <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/60 px-3">
-                <span className="min-w-0 truncate font-mono-code text-[11.5px] text-[var(--muted-foreground)]">
-                  {activeSurface.relativePath}
+                <span
+                  className="min-w-0 truncate font-mono-code text-[11.5px] text-[var(--muted-foreground)]"
+                  title={activeSurface.absolutePath}
+                >
+                  {activeSurface.relativePath ?? activeSurface.absolutePath}
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
+                  {activeSurface.relativePath && (
+                    <Button
+                      variant="ghost-muted"
+                      size="xs"
+                      title="插入 @路径 到输入框"
+                      onClick={() => insertIntoComposer(`@${activeSurface.relativePath} `)}
+                    >
+                      <FileCode className="h-3 w-3" />
+                      <span>@引用</span>
+                    </Button>
+                  )}
                   <Button
                     variant="ghost-muted"
-                    size="xs"
-                    title="插入 @路径 到输入框"
-                    onClick={() => insertIntoComposer(`@${activeSurface.relativePath} `)}
+                    size="icon-xs"
+                    title="在资源管理器中显示"
+                    onClick={() => void revealInExplorer(activeSurface.absolutePath)}
                   >
-                    <FileCode className="h-3 w-3" />
-                    <span>@引用</span>
+                    <FolderOpen className="h-3.5 w-3.5" />
                   </Button>
+                  {window.hoaDesktop?.openPathInOs && (
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-xs"
+                      title="使用系统默认程序打开"
+                      onClick={() => void openPathInOs(activeSurface.absolutePath)}
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </Button>
+                  )}
                   <Button
                     variant="ghost-muted"
                     size="icon-xs"
                     title="重新读取文件"
-                    onClick={() => void openFileAsTab(activeSurface.relativePath)}
+                    onClick={() =>
+                      void openFileAsTab(activeSurface.relativePath ?? activeSurface.absolutePath, {
+                        isRelative: Boolean(activeSurface.relativePath),
+                        line: activeSurface.targetLine,
+                        endLine: activeSurface.targetEndLine,
+                      })
+                    }
                   >
                     <RefreshCw className="h-3 w-3" />
                   </Button>
                   {preview && !preview.binary && <CopyButton text={preview.content} />}
                 </div>
               </div>
-              <div className="min-h-0 flex-1 overflow-auto p-3">
+              <div className="min-h-0 flex-1 overflow-auto p-2">
                 {!preview ? (
-                  <p className="text-[12px] text-[var(--muted-foreground)]">正在加载文件…</p>
+                  <p className="p-2 text-[12px] text-[var(--muted-foreground)]">正在加载文件…</p>
                 ) : preview.binary ? (
-                  <p className="text-[12px] text-[var(--muted-foreground)]">
-                    二进制文件（{preview.size.toLocaleString()} bytes），不支持文本预览。
-                  </p>
+                  <div className="flex flex-col items-start gap-2 p-2 text-[12px] text-[var(--muted-foreground)]">
+                    <p>二进制文件（{preview.size.toLocaleString()} bytes），不支持文本预览。</p>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="xs" onClick={() => void revealInExplorer(activeSurface.absolutePath)}>
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>在资源管理器中显示</span>
+                      </Button>
+                      {window.hoaDesktop?.openPathInOs && (
+                        <Button variant="outline" size="xs" onClick={() => void openPathInOs(activeSurface.absolutePath)}>
+                          <ExternalLink className="h-3 w-3" />
+                          <span>系统默认程序打开</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 ) : (
-                  <pre className="font-mono-code text-[length:var(--font-size-code,12px)] leading-relaxed whitespace-pre-wrap break-all text-[var(--foreground)]/90">
-                    {preview.content}
-                  </pre>
+                  <>
+                    <FileCodeViewer
+                      content={preview.content}
+                      targetLine={activeSurface.targetLine}
+                      targetEndLine={activeSurface.targetEndLine}
+                      focusNonce={activeSurface.focusNonce}
+                    />
+                    {preview.truncated && (
+                      <p className="mt-2 px-2 text-[11px] text-[var(--muted-foreground)]">
+                        文件较大，仅展示前 {(preview.content.length / 1024).toFixed(0)} KB 内容（总计{" "}
+                        {(preview.size / 1024).toFixed(1)} KB）。
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -1016,45 +1251,79 @@ export function RightPanel({
                     /{relPath}
                   </span>
                 </div>
-                <Button
-                  variant="ghost-muted"
-                  size="icon-xs"
-                  onClick={() => void navigateDir(relPath)}
-                  title="刷新目录"
-                >
-                  <RefreshCw className={cn("h-3 w-3", loadingFiles && "animate-spin")} />
-                </Button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    onClick={() => {
+                      const currentDir = relPath
+                        ? `${workspace.rootPath.replace(/\/+$/, "")}/${relPath.replace(/^\/+/, "")}`
+                        : workspace.rootPath;
+                      void revealInExplorer(currentDir, { openDirectory: true });
+                    }}
+                    title="在资源管理器中打开当前目录"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    onClick={() => void navigateDir(relPath)}
+                    title="刷新目录"
+                  >
+                    <RefreshCw className={cn("h-3 w-3", loadingFiles && "animate-spin")} />
+                  </Button>
+                </div>
               </div>
 
               <div className="space-y-0.5">
                 {entries.length === 0 ? (
                   <p className="py-8 text-center text-[12px] text-[var(--muted-foreground)]">空目录</p>
                 ) : (
-                  entries.map(entry => (
-                    <button
-                      key={entry.relativePath}
-                      type="button"
-                      onClick={() =>
-                        entry.isDirectory
-                          ? void navigateDir(entry.relativePath)
-                          : void openFileAsTab(entry.relativePath)
-                      }
-                      onContextMenu={e => openFileEntryContextMenu(e, entry)}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--foreground)]/90 transition-colors hover:bg-[var(--sidebar-row-hover)] cursor-pointer"
-                    >
-                      {entry.isDirectory ? (
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-[#51a2ff]/80" />
-                      ) : (
-                        <FileCode className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
-                      )}
-                      <span className="min-w-0 flex-1 truncate font-mono-code text-[11.5px]">{entry.name}</span>
-                      {!entry.isDirectory && (
-                        <span className="shrink-0 font-mono-code text-[10px] text-[var(--muted-foreground)]">
-                          {entry.size < 1024 ? `${entry.size}B` : `${(entry.size / 1024).toFixed(1)}K`}
-                        </span>
-                      )}
-                    </button>
-                  ))
+                  entries.map(entry => {
+                    const absPath = `${workspace.rootPath.replace(/\/+$/, "")}/${entry.relativePath}`;
+                    return (
+                      <div
+                        key={entry.relativePath}
+                        onContextMenu={e => openFileEntryContextMenu(e, entry)}
+                        className="group/file flex w-full items-center gap-1 rounded-lg px-2 py-1 text-left text-[12px] text-[var(--foreground)]/90 transition-colors hover:bg-[var(--sidebar-row-hover)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            entry.isDirectory
+                              ? void navigateDir(entry.relativePath)
+                              : void openFileAsTab(entry.relativePath, { isRelative: true })
+                          }
+                          className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left cursor-pointer"
+                        >
+                          {entry.isDirectory ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[#51a2ff]/80" />
+                          ) : (
+                            <FileCode className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-mono-code text-[11.5px]">{entry.name}</span>
+                        </button>
+                        {!entry.isDirectory && (
+                          <span className="shrink-0 font-mono-code text-[10px] text-[var(--muted-foreground)] group-hover/file:hidden">
+                            {entry.size < 1024 ? `${entry.size}B` : `${(entry.size / 1024).toFixed(1)}K`}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          title={entry.isDirectory ? "在资源管理器中打开目录" : "在资源管理器中显示"}
+                          aria-label={entry.isDirectory ? `在资源管理器中打开 ${entry.name}` : `在资源管理器中显示 ${entry.name}`}
+                          onClick={e => {
+                            e.stopPropagation();
+                            void revealInExplorer(absPath, { openDirectory: entry.isDirectory });
+                          }}
+                          className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--surface-raised)] hover:text-[var(--foreground)] group-hover/file:inline-flex cursor-pointer"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>

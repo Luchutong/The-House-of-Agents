@@ -55,6 +55,7 @@ export interface LinuxRuntime {
   claude: string | null;
   codex: string | null;
   hoaHome: string;
+  homeDir: string;
   path: string;
 }
 
@@ -87,7 +88,7 @@ const runtimeProbe = [
   'PATH="$HOME/.local/bin:$PATH"',
   'printf "\\0hoa-runtime\\0"',
   'printf "%s\\0" "$(uname -m)" "$(command -v node)" "$(node --version 2>/dev/null)"',
-  'printf "%s\\0" "$(command -v claude)" "$(command -v codex)" "${HOA_HOME:-$HOME/.house-of-agents}" "$PATH"',
+  'printf "%s\\0" "$(command -v claude)" "$(command -v codex)" "${HOA_HOME:-$HOME/.house-of-agents}" "$HOME" "$PATH"',
 ].join("\n");
 
 export class DesktopWslEnvironment {
@@ -119,6 +120,13 @@ export class DesktopWslEnvironment {
     return translated.startsWith("/") && !translated.includes("\0") ? translated : null;
   }
 
+  async translateLinuxPathToWindows(linuxPath: string, distro: string, options?: WslExecOptions): Promise<string | null> {
+    if (!linuxPath.startsWith("/") || linuxPath.includes("\0")) return null;
+    const path = await this.execute(["-d", distro, "--exec", "wslpath", "-w", linuxPath], options);
+    const translated = path.replace(/\r?\n$/, "");
+    return translated && !translated.includes("\0") ? translated : null;
+  }
+
   async probeLinuxRuntime(distro: string, options?: WslExecOptions): Promise<LinuxRuntime> {
     // This command emits NUL-delimited UTF-8, unlike wsl.exe's own output.
     const args = ["-d", distro, "--cd", "~", "--exec", "env", ...withoutHomeOptions, "/bin/sh", "-lc", runtimeProbe];
@@ -127,16 +135,18 @@ export class DesktopWslEnvironment {
     const marker = "\0hoa-runtime\0";
     const output = result.stdout.toString("utf8");
     const start = output.lastIndexOf(marker);
-    const [architecture, node, nodeVersion, claude, codex, hoaHome, path] =
+    const [architecture, node, nodeVersion, claude, codex, hoaHome, homeDir, path] =
       start < 0 ? [] : output.slice(start + marker.length).split("\0");
-    if (!architecture || !hoaHome?.startsWith("/") || !path) throw new Error("WSL returned incomplete runtime information");
+    if (!architecture || !hoaHome?.startsWith("/") || !homeDir?.startsWith("/") || !path) {
+      throw new Error("WSL returned incomplete runtime information");
+    }
     const major = /^v?(\d+)\.\d+\.\d+/.exec(nodeVersion ?? "")?.[1];
     return {
       architecture, node: node || null, nodeVersion: nodeVersion || null,
       nodeSupported: Boolean(node?.startsWith("/") && major && Number(major) >= 24),
       claude: claude?.startsWith("/") ? claude : null,
       codex: codex?.startsWith("/") ? codex : null,
-      hoaHome, path,
+      hoaHome, homeDir, path,
     };
   }
 

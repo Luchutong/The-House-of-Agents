@@ -2,8 +2,9 @@ import type { Session, SessionDetailResponse } from "@hoa/contracts";
 import { ArrowUp, ArrowUpRight, LoaderCircle, Plus, Square, Trash2 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { cn } from "../lib/cn";
-import { LiveWorkingBar, ToolWorkLog } from "./ToolWorkLog";
-import { Badge, Button, CopyButton, MarkdownContent, StatusDot } from "./ui/primitives";
+import { AssistantTurnView, getAssistantCopyText } from "./AssistantTurnView";
+import { LiveWorkingBar } from "./ToolWorkLog";
+import { Badge, Button, CopyButton, StatusDot } from "./ui/primitives";
 
 export interface SideChatPanelProps {
   sideSessions: Session[];
@@ -235,22 +236,15 @@ export function SideChatPanel({
                   {message.status === "interrupted" && <Badge tone="neutral">已中断</Badge>}
                   {message.content && (
                     <div className="ml-auto pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:group-focus-within:opacity-100">
-                      <CopyButton text={message.content} />
+                      <CopyButton text={getAssistantCopyText(message)} />
                     </div>
                   )}
                 </div>
-                {(message.toolCalls.length > 0 || message.thinking || message.status === "streaming") && (
-                  <ToolWorkLog
-                    toolCalls={message.toolCalls}
-                    thinking={message.thinking}
-                    activity={message.status === "streaming" ? activeDetail?.activity : null}
-                    startedAt={message.createdAt}
-                    completedAt={message.status !== "streaming" ? message.updatedAt : undefined}
-                    streaming={message.status === "streaming"}
-                    compact
-                  />
-                )}
-                {message.content && <div className="[&_.hoa-markdown]:text-[12px]"><MarkdownContent content={message.content} /></div>}
+                <AssistantTurnView
+                  message={message}
+                  activity={message.status === "streaming" ? activeDetail?.activity : null}
+                  compact
+                />
               </div>
             ))}
             {messages && (busy || activeDetail?.activity) && !streaming && (

@@ -94,7 +94,7 @@ function summarizeInput(name: string, input: unknown): string {
   return summarizeScalar(`${firstKey}=${typeof firstVal === "string" ? firstVal : JSON.stringify(firstVal)}`);
 }
 
-function parseToolMeta(tool: ToolCallRecord): ParsedToolMeta {
+export function parseToolMeta(tool: ToolCallRecord): ParsedToolMeta {
   const rawName = tool.name || "tool";
   const summary = summarizeInput(rawName, tool.input);
   const rawCommand = extractRawCommand(rawName, tool.input);
@@ -152,7 +152,7 @@ function parseToolMeta(tool: ToolCallRecord): ParsedToolMeta {
   return { category: "other", label: rawName, actionVerb: `执行 ${rawName}`, summary };
 }
 
-function CategoryIcon({ category, className }: { category: ParsedToolMeta["category"]; className?: string }) {
+export function CategoryIcon({ category, className }: { category: ParsedToolMeta["category"]; className?: string }) {
   switch (category) {
     case "command":
       return <Terminal className={className} />;
@@ -202,7 +202,7 @@ function lastThoughtPreview(thinking: string | undefined): string {
   return lines.slice(-2).join(" ");
 }
 
-function CompactToolRow({
+export function CompactToolRow({
   tool,
   compact,
 }: {
@@ -332,7 +332,7 @@ function CompactToolRow({
   );
 }
 
-function ReasoningTraceRow({ thinking, live }: { thinking: string; live: boolean }) {
+export function ReasoningTraceRow({ thinking, live }: { thinking: string; live: boolean }) {
   const [open, setOpen] = useState(false);
   const preview = useMemo(() => lastThoughtPreview(thinking), [thinking]);
   if (!thinking.trim()) return null;

@@ -24,6 +24,9 @@ export type ServerEvent =
       sessionId: string;
       messageId: string;
       delta: string;
+      segmentId?: string;
+      itemId?: string;
+      separator?: string;
     }
   | {
       type: "session.message.thinking_delta";
@@ -31,6 +34,10 @@ export type ServerEvent =
       messageId: string;
       offset: number;
       delta: string;
+      segmentId?: string;
+      itemId?: string;
+      segmentOffset?: number;
+      segmentDelta?: string;
     }
   | {
       type: "session.activity";

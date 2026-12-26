@@ -94,6 +94,12 @@ export function App() {
   const [rightTab, setRightTab] = useState<RightTab>("files");
   const [rightTabNonce, setRightTabNonce] = useState(0);
   const [rightActiveSurfaceId, setRightActiveSurfaceId] = useState<string | null>("files");
+  const [fileOpenRequest, setFileOpenRequest] = useState<{
+    path: string;
+    line?: number;
+    endLine?: number;
+    nonce: number;
+  } | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -499,6 +505,49 @@ export function App() {
     }
   }, []);
 
+  const openFile = useCallback(async (path: string, options?: { line?: number; endLine?: number }) => {
+    setRightOpen(true);
+    setFileOpenRequest(prev => ({
+      path,
+      ...(options?.line !== undefined ? { line: options.line } : {}),
+      ...(options?.endLine !== undefined ? { endLine: options.endLine } : {}),
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, []);
+
+  const revealInExplorer = useCallback(
+    async (path: string, options?: { openDirectory?: boolean }) => {
+      try {
+        if (window.hoaDesktop?.revealInExplorer) {
+          await window.hoaDesktop.revealInExplorer({
+            path,
+            ...(options?.openDirectory ? { openDirectory: true } : {}),
+          });
+        } else {
+          await api.revealFs({
+            path,
+            ...(options?.openDirectory ? { openDirectory: true } : {}),
+          });
+        }
+      } catch (err) {
+        report(err);
+      }
+    },
+    [report],
+  );
+
+  const openPathInOs = useCallback(
+    async (path: string) => {
+      if (!window.hoaDesktop?.openPathInOs) return;
+      try {
+        await window.hoaDesktop.openPathInOs({ path });
+      } catch (err) {
+        report(err);
+      }
+    },
+    [report],
+  );
+
   // Global keyboard shortcuts (Ctrl+K Command Palette, Ctrl+, Settings, Ctrl+` Terminal, Ctrl+B Sidebar)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -654,6 +703,9 @@ export function App() {
         rightOpen,
         rightTab,
         openRightPanel,
+        openFile,
+        revealInExplorer,
+        openPathInOs,
         sideChatSessionId,
         sideChatDetail,
         selectSideChat: id => setSideChatSessionId(id),
@@ -752,6 +804,10 @@ export function App() {
                 <RightPanel
                   tab={rightTab}
                   tabNonce={rightTabNonce}
+                  fileOpenRequest={fileOpenRequest}
+                  onFileOpenHandled={nonce =>
+                    setFileOpenRequest(prev => (prev && prev.nonce === nonce ? null : prev))
+                  }
                   maximized={rightMaximized}
                   onToggleMaximize={() => setRightMaximized(v => !v)}
                   onClose={() => {

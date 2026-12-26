@@ -54,19 +54,19 @@ import {
   type PromptStashEntry,
 } from "../lib/draftStash";
 import { agentName, approvalModeLabel, reasoningLabel, useWorkbench } from "../state";
+import { AssistantTurnView, getAssistantCopyText } from "./AssistantTurnView";
 import { ComposerCommandMenu } from "./ComposerCommandMenu";
 import { AgentBrandIcon, ComposerModelPopover, EffortSignalBars } from "./ComposerModelPopover";
 import { ComposerStashMenu } from "./ComposerStashMenu";
 import { ComposerToolsPopover } from "./ComposerToolsPopover";
 import { QueuedMessagesBar } from "./QueuedMessagesBar";
 import { TimelineMinimap } from "./TimelineMinimap";
-import { LiveWorkingBar, ToolWorkLog } from "./ToolWorkLog";
+import { LiveWorkingBar } from "./ToolWorkLog";
 import {
   Badge,
   Button,
   CopyButton,
   HoaBrandMark,
-  MarkdownContent,
   ModalShell,
 } from "./ui/primitives";
 
@@ -301,6 +301,7 @@ export function ConversationPane() {
     lastMsg?.content.length,
     lastMsg?.thinking?.length,
     lastMsg?.toolCalls.length,
+    lastMsg?.segments?.length,
     detail?.activity?.updatedAt,
     detail?.approvals.length,
     sending,
@@ -1166,23 +1167,15 @@ export function ConversationPane() {
                       </div>
                       {msg.content && (
                         <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                          <CopyButton text={msg.content} />
+                          <CopyButton text={getAssistantCopyText(msg)} />
                         </div>
                       )}
                     </div>
 
-                    {(msg.toolCalls.length > 0 || msg.thinking || msg.status === "streaming") && (
-                      <ToolWorkLog
-                        toolCalls={msg.toolCalls}
-                        thinking={msg.thinking}
-                        activity={msg.status === "streaming" ? detail?.activity : null}
-                        startedAt={msg.createdAt}
-                        completedAt={msg.status !== "streaming" ? msg.updatedAt : undefined}
-                        streaming={msg.status === "streaming"}
-                      />
-                    )}
-
-                    {msg.content && <MarkdownContent content={msg.content} />}
+                    <AssistantTurnView
+                      message={msg}
+                      activity={msg.status === "streaming" ? detail?.activity : null}
+                    />
                   </div>
                 );
               })

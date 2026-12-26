@@ -47,6 +47,7 @@ interface Turn {
   started: boolean;
   committed?: boolean;
   rawThinking?: string;
+  rawThinkingBySegmentId: Map<string, string>;
   deliverySettled?: boolean;
   outcome?: TurnStatus;
   launch?: RuntimeEntry;
@@ -1471,7 +1472,10 @@ export class RuntimeManager {
     this.ensureAgentReady(agentType);
     let resolveDone!: () => void;
     const done = new Promise<void>(resolve => { resolveDone = resolve; });
-    const turn: Turn = { workspaceId: workspace.id, agentType, started: false, cancelled: false, done, resolveDone };
+    const turn: Turn = {
+      workspaceId: workspace.id, agentType, started: false, cancelled: false,
+      rawThinkingBySegmentId: new Map(), done, resolveDone,
+    };
     this.turns.set(id, turn);
     turn.delivery = Promise.resolve().then(() => this.deliverMessage(id, workspace, input, turn));
     this.emitActiveTurnCount();
@@ -1545,7 +1549,7 @@ export class RuntimeManager {
       const common = { sessionId: id, toolCalls: [], modelConnectionId: plan.model.id, modelId: plan.model.modelId,
         createdAt: timestamp, updatedAt: timestamp };
       const user: C.SessionMessage = { ...common, id: randomUUID(), role: "user", content: this.redact(input.content), status: "completed" };
-      const assistant: C.SessionMessage = { ...common, id: randomUUID(), role: "assistant", content: "", status: "streaming" };
+      const assistant: C.SessionMessage = { ...common, id: randomUUID(), role: "assistant", content: "", status: "streaming", segments: [] };
       turn.message = assistant;
       turn.usageBeforeTurn = latest.tokenUsage;
       turn.started = true;
@@ -1627,21 +1631,95 @@ export class RuntimeManager {
         break;
       case "text_delta": {
         const delta = this.redact(event.delta);
-        turn.message = this.store.saveMessage({ ...turn.message, content: this.redact(turn.message.content + delta), updatedAt: now() });
-        this.emit({ type: "session.message.delta", sessionId: id, messageId: turn.message.id, delta });
+        if (!delta) break;
+        const ts = now();
+        const segments = [...(turn.message.segments ?? [])];
+        const last = segments.at(-1);
+        let matchIndex = -1;
+        if (event.itemId !== undefined) {
+          for (let idx = segments.length - 1; idx >= 0; idx--) {
+            const candidate = segments[idx]!;
+            if (candidate.kind === "text" && candidate.itemId === event.itemId) {
+              matchIndex = idx;
+              break;
+            }
+          }
+        } else if (last?.kind === "text" && last.itemId === undefined) {
+          matchIndex = segments.length - 1;
+        }
+        const previous = matchIndex >= 0
+          ? (segments[matchIndex] as Extract<C.MessageTimelineSegment, { kind: "text" }>)
+          : undefined;
+        const item = event.itemId ? { itemId: event.itemId } : {};
+        const segment: C.MessageTimelineSegment = {
+          id: previous?.id ?? randomUUID(), kind: "text", text: this.redact((previous?.text ?? "") + delta), ...item,
+          createdAt: previous?.createdAt ?? ts, updatedAt: ts,
+        };
+        let separator = "";
+        const { content } = turn.message;
+        if (previous) {
+          segments[matchIndex] = segment;
+        } else {
+          segments.push(segment);
+          if (content && !content.endsWith("\n\n")) separator = content.endsWith("\n") ? "\n" : "\n\n";
+        }
+        const nextContent = previous && matchIndex !== segments.length - 1
+          ? segments.filter((s): s is Extract<C.MessageTimelineSegment, { kind: "text" }> => s.kind === "text").map(s => s.text).join("\n\n")
+          : this.redact(content + separator + delta);
+        turn.message = this.store.saveMessage({
+          ...turn.message, content: this.redact(nextContent), segments, updatedAt: ts,
+        });
+        this.emit({
+          type: "session.message.delta", sessionId: id, messageId: turn.message.id, delta,
+          segmentId: segment.id, ...item, ...(separator ? { separator } : {}),
+        });
         this.setActivity(id, { messageId: turn.message.id, phase: "responding", label: "正在生成回复…" });
         break;
       }
       case "thinking_delta": {
         turn.rawThinking = (turn.rawThinking ?? "") + event.delta;
         const thinking = this.redactThinking(turn.rawThinking);
-        if (thinking === (turn.message.thinking ?? "")) break;
         const previous = turn.message.thinking ?? "";
+        const ts = now();
+        const segments = [...(turn.message.segments ?? [])];
+        const last = segments.at(-1);
+        let matchIndex = -1;
+        if (event.itemId !== undefined) {
+          for (let idx = segments.length - 1; idx >= 0; idx--) {
+            const candidate = segments[idx]!;
+            if (candidate.kind === "thinking" && candidate.itemId === event.itemId) {
+              matchIndex = idx;
+              break;
+            }
+          }
+        } else if (last?.kind === "thinking" && last.itemId === undefined) {
+          matchIndex = segments.length - 1;
+        }
+        const previousSegment = matchIndex >= 0
+          ? (segments[matchIndex] as Extract<C.MessageTimelineSegment, { kind: "thinking" }>)
+          : undefined;
+        const segmentId = previousSegment?.id ?? randomUUID();
+        const item = event.itemId ? { itemId: event.itemId } : {};
+        const raw = (turn.rawThinkingBySegmentId.get(segmentId) ?? "") + event.delta;
+        turn.rawThinkingBySegmentId.set(segmentId, raw);
+        const segment: C.MessageTimelineSegment = {
+          id: segmentId, kind: "thinking", text: this.redactThinking(raw), ...item,
+          createdAt: previousSegment?.createdAt ?? ts, updatedAt: ts,
+        };
+        if (previousSegment) segments[matchIndex] = segment;
+        else segments.push(segment);
+        const previousSegmentText = previousSegment?.text ?? "";
+        const segmentChanged = segment.text !== previousSegmentText;
+        turn.message = this.store.saveMessage({
+          ...turn.message, ...(thinking !== previous ? { thinking } : {}), segments, updatedAt: ts,
+        });
+        if (thinking === previous && !segmentChanged) break;
         const offset = thinking.startsWith(previous) ? previous.length : 0;
-        turn.message = this.store.saveMessage({ ...turn.message, thinking, updatedAt: now() });
+        const segmentOffset = segment.text.startsWith(previousSegmentText) ? previousSegmentText.length : 0;
         this.emit({
           type: "session.message.thinking_delta", sessionId: id, messageId: turn.message.id,
-          offset, delta: thinking.slice(offset),
+          offset, delta: thinking.slice(offset), segmentId, ...item, segmentOffset,
+          segmentDelta: segment.text.slice(segmentOffset),
         });
         const lastLine = thinking.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1);
         this.setActivity(id, {
@@ -1767,7 +1845,12 @@ export class RuntimeManager {
     const tools = [...message.toolCalls];
     const merged = index === -1 ? toolCall : { ...tools[index], ...toolCall };
     tools[index === -1 ? tools.length : index] = merged;
-    turn.message = this.store.saveMessage({ ...message, toolCalls: tools, updatedAt: now() });
+    const ts = now();
+    const segments = [...(message.segments ?? [])];
+    if (!segments.some(segment => segment.kind === "tool" && segment.toolCallId === merged.id)) {
+      segments.push({ id: `tool:${merged.id}`, kind: "tool", toolCallId: merged.id, createdAt: merged.startedAt ?? ts });
+    }
+    turn.message = this.store.saveMessage({ ...message, toolCalls: tools, segments, updatedAt: ts });
     this.emit({ type: "session.tool_call.updated", sessionId: id, messageId: message.id, toolCall: merged });
   }
 
@@ -1775,10 +1858,17 @@ export class RuntimeManager {
     if (this.turns.get(id) !== turn || !turn.message || turn.outcome) return;
     const session = this.requireSession(id);
     const timestamp = now();
+    const segments = turn.message.segments?.map(segment => {
+      if (outcome !== "completed" || segment.kind !== "thinking") return segment;
+      const raw = turn.rawThinkingBySegmentId.get(segment.id);
+      if (raw === undefined) return segment;
+      const text = this.redact(raw);
+      return text === segment.text ? segment : { ...segment, text, updatedAt: timestamp };
+    });
     const message: C.SessionMessage = {
       ...turn.message,
       ...(outcome === "completed" && turn.rawThinking !== undefined ? { thinking: this.redact(turn.rawThinking) } : {}),
-      status: outcome, toolCalls: interruptTools(turn.message), updatedAt: timestamp,
+      segments, status: outcome, toolCalls: interruptTools(turn.message), updatedAt: timestamp,
     };
     // Enforce T3 Code's context-preservation invariant: user interrupts (Stop / Promote) never wipe nativeSessionId.
     const runtimeAlive = Boolean(this.runtimes.get(id)?.transport.getPid());

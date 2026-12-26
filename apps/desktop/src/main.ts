@@ -1,16 +1,16 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { access, readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { access, readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, screen, session, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, screen, session, shell, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
 import type { DesktopBridgeApi, DesktopNotificationBadgeRequest, WslState } from "@hoa/contracts";
 import { LocalBackendProcess } from "./LocalBackendProcess.js";
 import { DesktopWslBackend } from "./wsl/DesktopWslBackend.js";
 import { DesktopWslEnvironment } from "./wsl/DesktopWslEnvironment.js";
 import { prepareLocalServerTree } from "./wsl/DesktopWslServerTree.js";
-import { linuxPathToUncPath } from "./wsl/wslPathParsing.js";
+import { linuxPathToUncPath, linuxPathToWindowsHostPath } from "./wsl/wslPathParsing.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const setupUrl = "hoa://setup/";
@@ -196,6 +196,34 @@ function installIpc(): void {
       return action(...args);
     });
   };
+  const hostPathFor = async (request: unknown): Promise<string> => {
+    if (!request || typeof request !== "object" || Array.isArray(request) ||
+        !("path" in request) || typeof request.path !== "string" || !request.path.trim() || request.path.includes("\0")) {
+      throw new TypeError("Invalid path request");
+    }
+    const { path } = request;
+    if (wsl) {
+      const distro = wsl.getWslState().distro;
+      const runtime = wsl.getLinuxRuntime();
+      const homeDir = runtime?.homeDir ?? (runtime ? posix.dirname(runtime.hoaHome) : undefined);
+      const expandedLinux = homeDir?.startsWith("/") && (path === "~" || path.startsWith("~/"))
+        ? homeDir + path.slice(1)
+        : path;
+      if (distro && expandedLinux.startsWith("/") && !expandedLinux.includes("\\") && !expandedLinux.split("/").includes("..")) {
+        const mapped = await environment.translateLinuxPathToWindows(posix.normalize(expandedLinux), distro, { timeout: 3_000 })
+          .catch(() => null);
+        if (mapped) return mapped;
+      }
+      return linuxPathToWindowsHostPath(path, distro ?? "", homeDir);
+    }
+    if (path === "~") return app.getPath("home");
+    if (path.startsWith("~/")) return join(app.getPath("home"), path.slice(2));
+    return resolve(path);
+  };
+  const openHostPath = async (path: string): Promise<void> => {
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
+  };
   const methods: Record<Exclude<keyof DesktopBridgeApi, "getLocalEnvironmentBootstraps">, (...args: unknown[]) => unknown> = {
     getWslState: () => wsl?.getWslState() ?? linuxWslState,
     setWslBackendEnabled: (enabled) => {
@@ -232,6 +260,28 @@ function installIpc(): void {
       }
       if (wsl) return wsl.toLocalBackendPath(request.backendId, request.path);
       return linuxBackend.getBootstrap()?.id === request.backendId && isAbsolute(request.path) ? request.path : null;
+    },
+    async revealInExplorer(request) {
+      const hostPath = await hostPathFor(request);
+      const openDirectory = (request as { openDirectory?: unknown }).openDirectory;
+      if (openDirectory !== undefined && typeof openDirectory !== "boolean") throw new TypeError("Expected a boolean");
+      if (openDirectory) {
+        const isDir = await stat(hostPath).then(info => info.isDirectory(), () => false);
+        if (isDir) {
+          await openHostPath(hostPath);
+          return;
+        }
+      }
+      shell.showItemInFolder(hostPath);
+    },
+    async openPathInOs(request) {
+      await openHostPath(await hostPathFor(request));
+    },
+    async openExternal(url) {
+      if (typeof url !== "string") throw new TypeError("Expected an HTTP or HTTPS URL");
+      const parsed = new URL(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new TypeError("Expected an HTTP or HTTPS URL");
+      await shell.openExternal(parsed.toString());
     },
     setNotificationBadge(request) {
       if (!window || window.isDestroyed()) return;

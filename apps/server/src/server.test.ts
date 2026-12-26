@@ -3,7 +3,7 @@ import type { AgentLaunchConfig, AgentTransport, NativeRequestId, NormalizedAgen
 import { normalizeReasoningEffort, resolveModelReasoningProfile } from "@hoa/contracts";
 import type * as C from "@hoa/contracts";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1131,6 +1131,44 @@ describe("RuntimeManager", () => {
     expect(runtime.getSession(session.id).session.nativeSessionId).toBeNull();
   });
 
+  it("persists chronological text and tool segments throughout a turn", async () => {
+    const { runtime, session, agents } = setup();
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.sendMessage(session.id, { content: "Summarize the report in stages" });
+    const agent = agents[0]!;
+    agent.emit({ type: "text_delta", itemId: "m1", delta: "Starting", streamed: true });
+    agent.emit({ type: "text_delta", itemId: "m1", delta: " the review.", streamed: true });
+    agent.emit({ type: "tool_call", toolCall: { id: "t1", name: "Read", input: {}, status: "running" } });
+    agent.emit({ type: "text_delta", itemId: "m2", delta: "Reviewing the figures.\n", streamed: true });
+    agent.emit({ type: "tool_call", toolCall: { id: "t2", name: "Read", input: {}, status: "running" } });
+    agent.emit({ type: "text_delta", itemId: "m3", delta: "The review is complete.", streamed: true });
+    agent.emit({ type: "tool_call", toolCall: { id: "t1", name: "Read", input: {}, status: "completed" } });
+
+    const message = runtime.getSession(session.id).messages.at(-1)!;
+    expect(message.content).toBe("Starting the review.\n\nReviewing the figures.\n\nThe review is complete.");
+    expect(message.segments).toMatchObject([
+      { id: expect.any(String), kind: "text", itemId: "m1", text: "Starting the review." },
+      { id: "tool:t1", kind: "tool", toolCallId: "t1", createdAt: message.toolCalls[0]!.startedAt },
+      { id: expect.any(String), kind: "text", itemId: "m2", text: "Reviewing the figures.\n" },
+      { id: "tool:t2", kind: "tool", toolCallId: "t2", createdAt: message.toolCalls[1]!.startedAt },
+      { id: expect.any(String), kind: "text", itemId: "m3", text: "The review is complete." },
+    ]);
+    expect(new Set(message.segments!.map(segment => segment.id)).size).toBe(5);
+    const deltaEvent = { type: "session.message.delta", sessionId: session.id, messageId: message.id };
+    expect(events.filter(event => event.type === "session.message.delta")).toEqual([
+      { ...deltaEvent, segmentId: message.segments![0]!.id, itemId: "m1", delta: "Starting" },
+      { ...deltaEvent, segmentId: message.segments![0]!.id, itemId: "m1", delta: " the review." },
+      { ...deltaEvent, segmentId: message.segments![2]!.id, itemId: "m2", delta: "Reviewing the figures.\n", separator: "\n\n" },
+      { ...deltaEvent, segmentId: message.segments![4]!.id, itemId: "m3", delta: "The review is complete.", separator: "\n" },
+    ]);
+
+    agent.complete();
+    expect(runtime.getSession(session.id).messages.at(-1)).toMatchObject({
+      id: message.id, status: "completed", content: message.content, segments: message.segments,
+    });
+  });
+
   it("withholds incomplete credential fragments in streamed thinking and broadcasts only redacted text", async () => {
     const { runtime, session, agents } = setup();
     const events: C.ServerEvent[] = [];
@@ -1143,9 +1181,39 @@ describe("RuntimeManager", () => {
     agent.emit({ type: "thinking_delta", delta: "-fake-credential.\n" });
     const thinking = runtime.getSession(session.id).messages.at(-1)?.thinking;
     expect(thinking).toBe("Comparing [REDACTED] and [REDACTED].\n");
+    expect(runtime.getSession(session.id).messages.at(-1)?.segments).toMatchObject([{ kind: "thinking", text: thinking }]);
     expect(JSON.stringify(events)).not.toMatch(/first-private-|model-credential|sk-fake-credential/);
     agent.complete();
     expect(runtime.getSession(session.id).messages.at(-1)?.thinking).toBe(thinking);
+  });
+
+  it("tracks segment-relative thinking offsets and flushes withheld text on completion", async () => {
+    const { runtime, session, agents } = setup();
+    const events: C.ServerEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.sendMessage(session.id, { content: "Review the report" });
+    const agent = agents[0]!;
+    agent.emit({ type: "thinking_delta", itemId: "a", delta: "First thought. " });
+    agent.emit({ type: "thinking_delta", itemId: "b", delta: "Second " });
+    agent.emit({ type: "thinking_delta", itemId: "b", delta: "thoughts s" });
+
+    const message = runtime.getSession(session.id).messages.at(-1)!;
+    expect(message.segments).toMatchObject([
+      { kind: "thinking", itemId: "a", text: "First thought. " },
+      { kind: "thinking", itemId: "b", text: "Second thoughts " },
+    ]);
+    const secondSegment = message.segments![1]!;
+    const thinkingEvents = events.filter(event => event.type === "session.message.thinking_delta");
+    expect(thinkingEvents.slice(1)).toMatchObject([
+      { itemId: "b", segmentId: secondSegment.id, offset: 15, segmentOffset: 0, delta: "Second " },
+      { itemId: "b", segmentId: secondSegment.id, offset: 22, segmentOffset: 7, delta: "thoughts " },
+    ]);
+
+    agent.complete();
+    expect(runtime.getSession(session.id).messages.at(-1)).toMatchObject({
+      thinking: "First thought. Second thoughts s",
+      segments: [message.segments![0], { id: secondSegment.id, kind: "thinking", text: "Second thoughts s" }],
+    });
   });
 
   it("streams thinking, live activity phases, and tool timing through completion", async () => {
@@ -1285,6 +1353,36 @@ describe("HTTP request handler", () => {
       body: headers["Content-Type"] === "application/json; charset=utf-8" ? JSON.parse(String(res.body)) : res.body,
     }));
   }
+
+  it("previews local files and rejects missing or invalid paths", async () => {
+    const { runtime } = setup();
+    const handler = createRequestHandler(runtime, { authToken: "local-token" });
+    const auth = "Bearer local-token";
+    const route = "/api/fs/file-content";
+    const preview = (path: string) => invoke(handler, "GET", route + "?path=" + encodeURIComponent(path), { auth });
+    const notes = join(dir, "notes report.txt");
+    const content = "Résumé\n";
+    writeFileSync(notes, content);
+    expect(await invoke(handler, "GET", route + "?path=" + encodeURIComponent(notes))).toMatchObject({ status: 401 });
+    expect(await preview(notes)).toMatchObject({
+      status: 200, body: { path: realpathSync.native(notes), size: Buffer.byteLength(content), binary: false, truncated: false, content },
+    });
+
+    const binary = join(dir, "binary");
+    writeFileSync(binary, Buffer.from([65, 0, 66]));
+    expect(await preview(binary)).toMatchObject({ status: 200, body: { size: 3, binary: true, truncated: false, content: "" } });
+    const large = join(dir, "large.txt");
+    const prefix = "a".repeat(256 * 1024 - 1);
+    writeFileSync(large, prefix + "é");
+    expect(await preview(large)).toMatchObject({
+      status: 200, body: { size: 256 * 1024 + 1, binary: false, truncated: true, content: prefix },
+    });
+
+    expect(await preview(join(dir, "missing"))).toMatchObject({ status: 404, body: { error: { code: "NOT_FOUND" } } });
+    for (const path of [dir, notes + "\0", "~/bad\0path", ""]) {
+      expect(await preview(path)).toMatchObject({ status: 400, body: { error: { code: "INVALID_REQUEST" } } });
+    }
+  });
 
   it("exposes manual CLI maintenance and authenticated follow-up queue routes", async () => {
     const home = useTestCliHome();

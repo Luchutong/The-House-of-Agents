@@ -4,11 +4,13 @@ import type {
   BootstrapSnapshot,
   DiscoveredSkill,
   McpServiceRuntime,
+  MessageTimelineSegment,
   ReloadWorkspaceSkillsResponse,
   ServerEvent,
   Session,
   SessionDetailResponse,
   SessionMcpOverride,
+  SessionMessage,
   Workspace,
   WorkspaceMcpPolicy,
 } from "@hoa/contracts";
@@ -116,6 +118,95 @@ export function applyEvent(data: BootstrapSnapshot, event: ServerEvent): Bootstr
   }
 }
 
+function appendTextSegment(
+  message: SessionMessage,
+  event: Extract<ServerEvent, { type: "session.message.delta" }>,
+): MessageTimelineSegment[] | undefined {
+  if (!event.segmentId && !message.segments) return message.segments;
+  const nowIso = new Date().toISOString();
+  const segments = [...(message.segments ?? [])];
+  if (event.segmentId) {
+    const idx = segments.findIndex(seg => seg.id === event.segmentId && seg.kind === "text");
+    if (idx >= 0) {
+      const prev = segments[idx] as Extract<MessageTimelineSegment, { kind: "text" }>;
+      segments[idx] = { ...prev, text: prev.text + event.delta, updatedAt: nowIso };
+      return segments;
+    }
+    segments.push({
+      id: event.segmentId,
+      kind: "text",
+      text: event.delta,
+      ...(event.itemId ? { itemId: event.itemId } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return segments;
+  }
+  const last = segments.at(-1);
+  if (last?.kind === "text" && (event.itemId === undefined ? last.itemId === undefined : last.itemId === event.itemId)) {
+    segments[segments.length - 1] = { ...last, text: last.text + event.delta, updatedAt: nowIso };
+  } else {
+    segments.push({
+      id: `text-${segments.length}`,
+      kind: "text",
+      text: event.delta,
+      ...(event.itemId ? { itemId: event.itemId } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+  return segments;
+}
+
+function appendThinkingSegment(
+  message: SessionMessage,
+  event: Extract<ServerEvent, { type: "session.message.thinking_delta" }>,
+): MessageTimelineSegment[] | undefined {
+  if (!event.segmentId && !message.segments) return message.segments;
+  const nowIso = new Date().toISOString();
+  const segments = [...(message.segments ?? [])];
+  const segmentPiece = event.segmentDelta ?? event.delta;
+  if (event.segmentId) {
+    const idx = segments.findIndex(seg => seg.id === event.segmentId && seg.kind === "thinking");
+    if (idx >= 0) {
+      const prev = segments[idx] as Extract<MessageTimelineSegment, { kind: "thinking" }>;
+      const offset = event.segmentOffset ?? prev.text.length;
+      segments[idx] = { ...prev, text: prev.text.slice(0, offset) + segmentPiece, updatedAt: nowIso };
+      return segments;
+    }
+    segments.push({
+      id: event.segmentId,
+      kind: "thinking",
+      text: segmentPiece,
+      ...(event.itemId ? { itemId: event.itemId } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return segments;
+  }
+  return segments;
+}
+
+function upsertToolSegment(
+  message: SessionMessage,
+  toolCallId: string,
+  startedAt?: string,
+): MessageTimelineSegment[] | undefined {
+  if (!message.segments) return message.segments;
+  if (message.segments.some(seg => seg.kind === "tool" && seg.toolCallId === toolCallId)) {
+    return message.segments;
+  }
+  return [
+    ...message.segments,
+    {
+      id: `tool:${toolCallId}`,
+      kind: "tool",
+      toolCallId,
+      createdAt: startedAt ?? new Date().toISOString(),
+    },
+  ];
+}
+
 export function applyDetail(d: SessionDetailResponse, event: ServerEvent): SessionDetailResponse {
   if (event.type === "session.updated") {
     return event.session.id === d.session.id ? { ...d, session: event.session } : d;
@@ -132,7 +223,13 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
       return {
         ...d,
         messages: d.messages.map(m =>
-          m.id === event.messageId && m.status === "streaming" ? { ...m, content: m.content + event.delta } : m,
+          m.id === event.messageId && m.status === "streaming"
+            ? {
+                ...m,
+                content: m.content + (event.separator ?? "") + event.delta,
+                segments: appendTextSegment(m, event),
+              }
+            : m,
         ),
       };
     case "session.message.thinking_delta":
@@ -140,7 +237,11 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
         ...d,
         messages: d.messages.map(m =>
           m.id === event.messageId && m.status === "streaming"
-            ? { ...m, thinking: (m.thinking ?? "").slice(0, event.offset) + event.delta }
+            ? {
+                ...m,
+                thinking: (m.thinking ?? "").slice(0, event.offset) + event.delta,
+                segments: appendThinkingSegment(m, event),
+              }
             : m,
         ),
       };
@@ -150,7 +251,13 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
       return {
         ...d,
         messages: d.messages.map(m =>
-          m.id === event.messageId ? { ...m, toolCalls: upsert(m.toolCalls, event.toolCall) } : m,
+          m.id === event.messageId
+            ? {
+                ...m,
+                toolCalls: upsert(m.toolCalls, event.toolCall),
+                segments: upsertToolSegment(m, event.toolCall.id, event.toolCall.startedAt),
+              }
+            : m,
         ),
       };
     case "session.mcp.report":
@@ -163,29 +270,79 @@ export function applyDetail(d: SessionDetailResponse, event: ServerEvent): Sessi
 }
 
 export function reconcileDetail(snapshot: SessionDetailResponse, events: ServerEvent[]) {
-  const deltas = new Map<string, string>();
+  // Replay buffered events in strict chronological order so interleaved text/tool/thinking
+  // segments preserve their exact arrival sequence while deduplicating any text prefix
+  // already captured in `snapshot`.
+  const snapshotContentByMsg = new Map(snapshot.messages.map(m => [m.id, m.content]));
+  const snapshotSegmentTextByMsg = new Map(
+    snapshot.messages.map(m => [
+      m.id,
+      new Map(
+        (m.segments ?? [])
+          .filter((s): s is Extract<MessageTimelineSegment, { kind: "text" }> => s.kind === "text")
+          .map(s => [s.id, s.text]),
+      ),
+    ]),
+  );
+  const seenContentByMsg = new Map<string, string>();
+  const seenSegmentByMsg = new Map<string, Map<string, string>>();
+
   let detail = snapshot;
   for (const event of events) {
-    if (event.type === "session.message.delta" && event.sessionId === snapshot.session.id) {
-      deltas.set(event.messageId, (deltas.get(event.messageId) ?? "") + event.delta);
-    } else {
+    if (event.type !== "session.message.delta" || event.sessionId !== snapshot.session.id) {
       detail = applyDetail(detail, event);
+      continue;
     }
-  }
-  return {
-    ...detail,
-    messages: detail.messages.map(message => {
-      if (message.status !== "streaming") return message;
-      let next = message;
-      const delta = deltas.get(message.id);
-      if (delta) {
-        let overlap = Math.min(next.content.length, delta.length);
-        while (overlap && !next.content.endsWith(delta.slice(0, overlap))) overlap--;
-        next = { ...next, content: next.content + delta.slice(overlap) };
+
+    const msgId = event.messageId;
+    const baseContent = snapshotContentByMsg.get(msgId) ?? "";
+    const prevSeenContent = seenContentByMsg.get(msgId) ?? "";
+    const rawPiece = (event.separator ?? "") + event.delta;
+    const nextSeenContent = prevSeenContent + rawPiece;
+    seenContentByMsg.set(msgId, nextSeenContent);
+
+    // Determine how much of `rawPiece` extends beyond `baseContent`
+    let contentDeltaToAdd = rawPiece;
+    if (baseContent.length > 0) {
+      let overlap = Math.min(baseContent.length, nextSeenContent.length);
+      while (overlap > 0 && !baseContent.endsWith(nextSeenContent.slice(0, overlap))) overlap--;
+      const alreadyApplied = Math.max(0, overlap - prevSeenContent.length);
+      contentDeltaToAdd = rawPiece.slice(alreadyApplied);
+    }
+
+    let segmentDeltaToAdd = event.delta;
+    if (event.segmentId) {
+      const baseSegText = snapshotSegmentTextByMsg.get(msgId)?.get(event.segmentId) ?? "";
+      const seenMap = seenSegmentByMsg.get(msgId) ?? new Map<string, string>();
+      const prevSeenSeg = seenMap.get(event.segmentId) ?? "";
+      const nextSeenSeg = prevSeenSeg + event.delta;
+      seenMap.set(event.segmentId, nextSeenSeg);
+      seenSegmentByMsg.set(msgId, seenMap);
+      if (baseSegText.length > 0) {
+        let overlap = Math.min(baseSegText.length, nextSeenSeg.length);
+        while (overlap > 0 && !baseSegText.endsWith(nextSeenSeg.slice(0, overlap))) overlap--;
+        const alreadyApplied = Math.max(0, overlap - prevSeenSeg.length);
+        segmentDeltaToAdd = event.delta.slice(alreadyApplied);
       }
-      return next;
-    }),
-  };
+    }
+
+    detail = {
+      ...detail,
+      messages: detail.messages.map(m => {
+        if (m.id !== msgId || m.status !== "streaming") return m;
+        const nextSegments =
+          segmentDeltaToAdd.length > 0
+            ? appendTextSegment(m, { ...event, delta: segmentDeltaToAdd })
+            : m.segments;
+        return {
+          ...m,
+          content: m.content + contentDeltaToAdd,
+          segments: nextSegments,
+        };
+      }),
+    };
+  }
+  return detail;
 }
 
 export interface Workbench {
@@ -211,6 +368,9 @@ export interface Workbench {
   rightOpen: boolean;
   rightTab: RightTab;
   openRightPanel: (tab?: RightTab) => void;
+  openFile: (path: string, options?: { line?: number; endLine?: number }) => Promise<void>;
+  revealInExplorer: (path: string, options?: { openDirectory?: boolean }) => Promise<void>;
+  openPathInOs: (path: string) => Promise<void>;
   sideChatSessionId: string | null;
   sideChatDetail?: SessionDetailResponse;
   selectSideChat: (sessionId: string | null) => void;

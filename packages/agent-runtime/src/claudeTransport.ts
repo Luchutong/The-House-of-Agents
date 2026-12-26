@@ -333,6 +333,7 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     }
     const index = number(event.index);
     if (index === undefined) return;
+    const itemId = this.#messageId ? `${this.#messageId}:${index}` : undefined;
     if (event.type === "content_block_start") {
       const content = object(event.content_block);
       const type = string(content.type);
@@ -345,9 +346,9 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       };
       this.#blocks.set(index, block);
       if (type === "text" && block.text) {
-        this.emit({ type: "text_delta", delta: this.redact(block.text), itemId: this.#messageId, streamed: true });
+        this.emit({ type: "text_delta", delta: this.redact(block.text), itemId, streamed: true });
       } else if (type === "thinking") {
-        if (block.text) this.emit({ type: "thinking_delta", delta: this.redact(block.text), itemId: this.#messageId });
+        if (block.text) this.emit({ type: "thinking_delta", delta: this.redact(block.text), itemId });
         this.emit({ type: "status", status: "thinking" });
       }
       if (type === "tool_use") this.#toolUse(content);
@@ -362,10 +363,10 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
       const json = string(delta.partial_json);
       if (delta.type === "text_delta" && text) {
         block.text += text;
-        this.emit({ type: "text_delta", delta: this.redact(text), itemId: this.#messageId, streamed: true });
+        this.emit({ type: "text_delta", delta: this.redact(text), itemId, streamed: true });
       } else if (delta.type === "thinking_delta" && thinking) {
         block.text += thinking;
-        this.emit({ type: "thinking_delta", delta: this.redact(thinking), itemId: this.#messageId });
+        this.emit({ type: "thinking_delta", delta: this.redact(thinking), itemId });
       } else if (delta.type === "input_json_delta" && json) {
         block.inputJson += json;
       }
@@ -385,32 +386,25 @@ export class ClaudeTransport extends AgentProcess implements AgentTransport {
     if (id && this.#messageId && id !== this.#messageId) this.#blocks.clear();
     if (id) this.#messageId = id;
     const matched = new Set<StreamBlock>();
-    for (const value of array(assistant.content)) {
+    for (const [contentIndex, value] of array(assistant.content).entries()) {
       const block = object(value);
-      if (block.type === "text") {
-        const text = string(block.text) ?? "";
-        const candidates = [...this.#blocks.values()].filter(candidate =>
-          candidate.type === "text" && !matched.has(candidate) && text.startsWith(candidate.text));
-        const streamed = candidates.find(candidate => !candidate.reconciled) ?? candidates[0];
+      if (block.type === "text" || block.type === "thinking") {
+        const text = string(block.type === "text" ? block.text : block.thinking) ?? "";
+        const candidates = [...this.#blocks].filter(([, candidate]) =>
+          candidate.type === block.type && !matched.has(candidate) && text.startsWith(candidate.text));
+        const [blockIndex, streamed] = candidates.find(([, candidate]) => !candidate.reconciled)
+          ?? candidates[0] ?? [contentIndex, undefined];
+        const suffix = text.slice(streamed?.text.length ?? 0);
         if (streamed) {
           matched.add(streamed);
           streamed.reconciled = true;
+          streamed.text = text;
         }
-        const suffix = text.slice(streamed?.text.length ?? 0);
-        if (streamed) streamed.text = text;
-        if (suffix) this.emit({ type: "text_delta", delta: this.redact(suffix), itemId: id, streamed: false });
-      } else if (block.type === "thinking") {
-        const text = string(block.thinking) ?? "";
-        const candidates = [...this.#blocks.values()].filter(candidate =>
-          candidate.type === "thinking" && !matched.has(candidate) && text.startsWith(candidate.text));
-        const streamed = candidates.find(candidate => !candidate.reconciled) ?? candidates[0];
-        if (streamed) {
-          matched.add(streamed);
-          streamed.reconciled = true;
-        }
-        const suffix = text.slice(streamed?.text.length ?? 0);
-        if (streamed) streamed.text = text;
-        if (suffix) this.emit({ type: "thinking_delta", delta: this.redact(suffix), itemId: id });
+        if (!suffix) continue;
+        const itemId = id ? `${id}:${blockIndex}` : undefined;
+        const delta = this.redact(suffix);
+        if (block.type === "text") this.emit({ type: "text_delta", delta, itemId, streamed: false });
+        else this.emit({ type: "thinking_delta", delta, itemId });
       } else if (block.type === "tool_use") {
         this.#toolUse(block);
       }

@@ -1,4 +1,5 @@
 import { isUtf8 } from "node:buffer";
+import { posix, win32 } from "node:path";
 import type { WslDistro } from "@hoa/contracts";
 
 export function decodeWslOutput(buffer: Buffer): string {
@@ -51,6 +52,16 @@ export function linuxPathToUncPath(linuxPath: string, distro: string): string {
   }
   const suffix = linuxPath.split("/").filter(Boolean).join("\\");
   return `\\\\wsl.localhost\\${distro}${suffix ? "\\" + suffix : ""}`;
+}
+
+export function linuxPathToWindowsHostPath(linuxPath: string, distro: string, homeDir?: string): string {
+  const expandHome = homeDir?.startsWith("/") && (linuxPath === "~" || linuxPath.startsWith("~/"));
+  const path = expandHome ? homeDir + linuxPath.slice(1) : linuxPath;
+  if (path.includes("\0") || path.split(/[\\/]/).includes("..")) throw new TypeError("Invalid path");
+  if (isWindowsDrivePath(path) || path.startsWith("\\\\")) return win32.normalize(path);
+  if (!path.startsWith("/") || path.includes("\\")) throw new TypeError("Expected an absolute Linux or Windows path");
+  const normalized = posix.normalize(path);
+  return linuxPathToUncPath(normalized, distro);
 }
 
 function withoutWin32Prefix(path: string): string {
