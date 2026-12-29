@@ -1,76 +1,86 @@
-#!/usr/bin/env node
-import { parseArgs } from "node:util";
-import { redactSecrets } from "@hoa/agent-runtime";
-import { createHoaServer, type HoaServerOptions } from "./index.js";
+// oxlint-disable effecttsgo/node-builtin-import -- The service launcher starts before the CLI runtime.
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+import * as NodeSea from "node:sea";
+import * as NodeURL from "node:url";
 
-interface DesktopBootstrap {
-  host: "127.0.0.1";
-  port: number;
-  bootstrapToken: string;
-  readinessSecret: string;
-}
+import { isEntrypoint } from "./entrypoint.ts";
 
-async function readBootstrap(): Promise<DesktopBootstrap> {
-  process.stdin.setEncoding("utf8");
-  let line = "";
-  for await (const chunk of process.stdin) {
-    const newline = chunk.indexOf("\n");
-    line += newline < 0 ? chunk : chunk.slice(0, newline);
-    if (line.length > 4096) break;
-    if (newline < 0) continue;
-    let data: unknown;
-    try { data = JSON.parse(line); } catch { break; }
-    if (!data || typeof data !== "object") break;
-    const { host, port, bootstrapToken, readinessSecret } = data as Partial<DesktopBootstrap>;
-    if (host !== "127.0.0.1" || !Number.isInteger(port) || port! < 0 || port! > 65535 ||
-        typeof bootstrapToken !== "string" || !bootstrapToken || typeof readinessSecret !== "string" || !readinessSecret) break;
-    return { host, port: port!, bootstrapToken, readinessSecret };
+// Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
+async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
+  if (!NodeSea.isSea()) return import("./binMain.ts");
+
+  // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
+  const require = NodeModule.createRequire(import.meta.url);
+  // require() resolves links in the executable path, such as a Windows junction.
+  const cliUrl = NodeURL.pathToFileURL(require.resolve(process.execPath)).href;
+  // The CLI's chunks are assets that appear to sit beside the executable. The hooks stay
+  // registered because the CLI imports most of its chunks lazily.
+  const assets = new Map([[cliUrl, "binMain.mjs"]]);
+  for (const key of NodeSea.getAssetKeys()) {
+    if (key !== "binMain.mjs") assets.set(new URL(key, cliUrl).href, key);
   }
-  throw new Error("Invalid desktop bootstrap payload on stdin");
-}
-
-const secrets = new Set<string>();
-async function main(): Promise<void> {
-  if (process.env.HOA_AUTH_TOKEN) secrets.add(process.env.HOA_AUTH_TOKEN);
-  const tokenFlag = process.argv.findIndex(argument => argument === "--token");
-  if (tokenFlag !== -1 && process.argv[tokenFlag + 1]) secrets.add(process.argv[tokenFlag + 1]!);
-  for (const argument of process.argv) if (argument.startsWith("--token=")) secrets.add(argument.slice("--token=".length));
-  const { values } = parseArgs({
-    options: {
-      "bootstrap-fd": { type: "string" }, port: { type: "string" }, host: { type: "string" },
-      "hoa-home": { type: "string" }, token: { type: "string" },
-      "allow-non-loopback": { type: "boolean" }, force: { type: "boolean" },
+  NodeModule.registerHooks({
+    resolve(specifier, context, next) {
+      const { parentURL } = context;
+      const url =
+        parentURL !== undefined && assets.has(parentURL) && specifier.startsWith("./")
+          ? new URL(specifier, parentURL).href
+          : undefined;
+      if (url === undefined || !assets.has(url)) return next(specifier, context);
+      return { url, format: "module", shortCircuit: true };
+    },
+    load(url, context, next) {
+      const asset = assets.get(url);
+      if (asset === undefined) return next(url, context);
+      return {
+        format: "module",
+        source: new Uint8Array(NodeSea.getRawAsset(asset)),
+        shortCircuit: true,
+      };
     },
   });
-  const options: HoaServerOptions = { hoaHome: values["hoa-home"] ?? process.env.HOA_HOME };
-  if (values["bootstrap-fd"] !== undefined) {
-    if (values["bootstrap-fd"] !== "0") throw new Error("Only --bootstrap-fd 0 (stdin) is supported");
-    const bootstrap = await readBootstrap();
-    Object.assign(options, {
-      host: bootstrap.host, port: bootstrap.port, authToken: bootstrap.bootstrapToken, readinessSecret: bootstrap.readinessSecret,
-    });
-  } else {
-    const port = values.port ?? process.env.HOA_PORT ?? "4177";
-    if (!/^\d+$/.test(port)) throw new Error("Invalid port");
-    Object.assign(options, {
-      port: Number(port), host: values.host, authToken: values.token ?? process.env.HOA_AUTH_TOKEN,
-      allowNonLoopback: values["allow-non-loopback"] || values.force,
-    });
-  }
-  for (const secret of [options.authToken, options.readinessSecret]) if (secret) secrets.add(secret);
-  const server = await createHoaServer(options);
-  const stop = () => {
-    void server.close().catch(error => {
-      console.error(server.runtime.redact(error instanceof Error ? error.message : "Server shutdown failed"));
-      process.exitCode = 1;
-    });
-  };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
-  if (values["bootstrap-fd"] === undefined) console.log(server.url);
+  return require(process.execPath) as typeof import("./binMain.ts");
 }
 
-void main().catch(error => {
-  console.error(redactSecrets(error instanceof Error ? error.message : "Could not start the server", secrets));
-  process.exitCode = 1;
-});
+function ignoreOutputError(): void {}
+
+if (
+  isEntrypoint({
+    moduleUrl: import.meta.url,
+    entryPath: process.argv[1],
+    runtimeMain: import.meta.main,
+  })
+) {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- The bootstrap runs before the CLI runtime.
+  if (process.platform === "linux") {
+    // Write /proc/self/comm instead of setting process.title so /proc/self/cmdline and
+    // `ps -ww -o args=` keep the full command line for SSH tunnel checks and monitors.
+    try {
+      NodeFS.writeFileSync("/proc/self/comm", "t3");
+    } catch {}
+  }
+
+  // Logs go to stdout and stderr, which may be a closed desktop launcher pipe or a log file on
+  // a full disk. Node emits a failed write as an unhandled stream error that crashes the process
+  // and skips shutdown, so drop the line instead.
+  process.stdout.on("error", ignoreOutputError);
+  process.stderr.on("error", ignoreOutputError);
+
+  // The launcher owns shutdown until its child exits, so it bypasses the Effect CLI runtime.
+  // A service unit passes nothing, or on Windows the launcher's own flags; help and anything
+  // else go through the full CLI.
+  const launcher =
+    process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
+  const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
+  if (launcher !== undefined && launcherOptions !== undefined) {
+    await launcher.runServiceLauncherCli(launcherOptions);
+  } else if (process.argv[2] === "__process-launcher") {
+    // Single executables host the launcher here; other builds run it with `node -e`.
+    const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");
+    run();
+  } else {
+    const { runCliCommand } = await loadCliMain();
+    await runCliCommand();
+  }
+}

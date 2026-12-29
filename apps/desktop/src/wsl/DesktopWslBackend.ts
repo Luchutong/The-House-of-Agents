@@ -1,186 +1,221 @@
-import { spawn } from "node:child_process";
-import type { LocalEnvironmentBootstrap, WslState } from "@hoa/contracts";
-import { LocalBackendProcess, type BackendLaunch, type LocalBackendProcessOptions } from "../LocalBackendProcess.js";
-import {
-  buildWslServerLaunchArgs,
-  DesktopWslEnvironment,
-  runWsl,
-  wslHostEnvironment,
-  type LinuxRuntime,
-} from "./DesktopWslEnvironment.js";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 
-export { createReadinessProof, findFreeLoopbackPort, verifyReadinessProof } from "../LocalBackendProcess.js";
+import * as NetService from "@t3tools/shared/Net";
 
-type WslSettings = Pick<WslState, "enabled" | "distro" | "wslOnly">;
+import * as DesktopObservability from "../app/DesktopObservability.ts";
+import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
+import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopWslEnvironment from "./DesktopWslEnvironment.ts";
 
-export interface DesktopWslBackendOptions extends LocalBackendProcessOptions {
-  environment?: Pick<DesktopWslEnvironment, "checkWslAvailability" | "listDistros" | "prewarmDistro" |
-    "probeLinuxRuntime" | "translateWindowsPathToLinux">;
-  settings?: Partial<WslSettings>;
-  resolveServerEntry: (distro: string, runtime: LinuxRuntime, signal: AbortSignal) => Promise<string>;
-  launch?: (args: string[], distro: string, node: string, launchId: string) => BackendLaunch;
-}
+export const WSL_INSTANCE_ID_PREFIX = "wsl:";
+const WSL_DEFAULT_DISTRO_ID = `${WSL_INSTANCE_ID_PREFIX}default`;
+const MAX_TCP_PORT = 65_535;
 
-// wsl.exe is a Windows launcher. Use a fresh WSL command to signal only the
-// Linux backend marked by this launch. Match the complete environment entry.
-const stopGuestScript = [
-  'const fs = require("node:fs");',
-  'const tag = Buffer.from("HOA_DESKTOP_LAUNCH_ID=" + process.argv[1]);',
-  'const pids = () => fs.readdirSync("/proc").filter(p => /^\\d+$/.test(p) && +p !== process.pid && (() => {',
-  '  try { return fs.readFileSync("/proc/" + p + "/environ").toString().split("\\0").includes(tag.toString()); }',
-  '  catch { return false; }',
-  '})());',
-  'const signal = (kind) => { for (const pid of pids()) {',
-  '  try { process.kill(+pid, kind); } catch (error) { if (error.code !== "ESRCH") throw error; }',
-  '} };',
-  'signal("SIGTERM");',
-  'setTimeout(() => signal("SIGKILL"), 750);',
-].join("\n");
+export class DesktopWslBackend extends Context.Service<
+  DesktopWslBackend,
+  {
+    readonly reconcile: Effect.Effect<void>;
+    readonly lastPreflightError: Effect.Effect<Option.Option<string>>;
+  }
+>()("@t3tools/desktop/wsl/DesktopWslBackend") {}
 
-function launchWsl(args: string[], distro: string, node: string, launchId: string): BackendLaunch {
-  const child = spawn("wsl.exe", args, { windowsHide: true, env: wslHostEnvironment(), stdio: "pipe" });
-  return {
-    child,
-    async stopGuest() {
-      if (!child.pid) return;
-      const result = await runWsl(
-        ["-d", distro, "--cd", "~", "--exec", node, "-e", stopGuestScript, launchId],
-        { timeout: 4_000 },
+const { logInfo: logWslBackendInfo, logWarning: logWslBackendWarning } =
+  DesktopObservability.makeComponentLogger("desktop-wsl-backend");
+
+const resolveTargetInstanceId = (distro: string | null): DesktopBackendPool.BackendInstanceId =>
+  DesktopBackendPool.BackendInstanceId(
+    distro === null ? WSL_DEFAULT_DISTRO_ID : `${WSL_INSTANCE_ID_PREFIX}${distro}`,
+  );
+
+const isWslInstanceId = (id: DesktopBackendPool.BackendInstanceId): boolean =>
+  id.startsWith(WSL_INSTANCE_ID_PREFIX);
+
+const buildLabel = (distro: string | null): string =>
+  distro === null ? "WSL (default distro)" : `WSL (${distro})`;
+
+// WSL auto-forwards loopback ports, so only IPv4 loopback availability matters.
+const scanForWslPort = Effect.fn("desktop.wslBackend.scanForWslPort")(function* (
+  startPort: number,
+): Effect.fn.Return<number, NetService.NetError, NetService.NetService> {
+  const net = yield* NetService.NetService;
+  for (let port = startPort; port <= MAX_TCP_PORT; port += 1) {
+    if (yield* net.canListenOnHost(port, "127.0.0.1")) {
+      return port;
+    }
+  }
+  return yield* new NetService.NetError({
+    message: `No loopback port available for WSL backend between ${startPort} and ${MAX_TCP_PORT}.`,
+  });
+});
+
+export const layer = Layer.effect(
+  DesktopWslBackend,
+  Effect.gen(function* () {
+    const pool = yield* DesktopBackendPool.DesktopBackendPool;
+    const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+    const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+    const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
+    const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+    const net = yield* NetService.NetService;
+    // Serialize bootstrap and IPC reconciles so concurrent reads cannot register competing WSL instances.
+    const reconcileMutex = yield* Semaphore.make(1);
+
+    const preflightErrorRef = yield* Ref.make(Option.none<string>());
+    const refusedInstanceRef = yield* Ref.make(Option.none<DesktopBackendPool.BackendInstanceId>());
+
+    const findExistingWslInstance = pool.list.pipe(
+      Effect.map((instances) => instances.find((instance) => isWslInstanceId(instance.id))),
+      Effect.map(Option.fromNullishOr),
+    );
+
+    const stopExisting = (id: DesktopBackendPool.BackendInstanceId) =>
+      pool.unregister(id).pipe(
+        Effect.catchTags({
+          DesktopBackendPoolCannotUnregisterPrimaryError: (cause) =>
+            logWslBackendWarning("refusing to unregister primary as wsl instance", {
+              id,
+              error: cause.message,
+            }),
+        }),
       );
-      if (result.exitCode !== 0 && child.exitCode === null && child.signalCode === null) {
-        throw new Error("Could not stop the desktop backend inside WSL");
+
+    const startNew = Effect.fn("desktop.wslBackend.startNew")(function* (input: {
+      readonly distro: string | null;
+    }) {
+      const primaryConfig = yield* serverExposure.backendConfig;
+      const port = yield* scanForWslPort(primaryConfig.port + 1).pipe(
+        Effect.provideService(NetService.NetService, net),
+        Effect.asSome,
+        Effect.catch((error) =>
+          logWslBackendWarning("could not allocate port for WSL backend", {
+            error: error.message,
+          }).pipe(Effect.as(Option.none<number>())),
+        ),
+      );
+
+      if (Option.isNone(port)) {
+        return;
       }
-    },
-  };
-}
+      const allocatedPort = port.value;
 
-export class DesktopWslBackend {
-  private readonly environment: NonNullable<DesktopWslBackendOptions["environment"]>;
-  private readonly process: LocalBackendProcess;
-  private settings: WslSettings;
-  private state: WslState;
-  private runtime: LinuxRuntime | null = null;
-  private queue: Promise<unknown> = Promise.resolve();
-  private startup?: AbortController;
-  private epoch = 0;
+      const targetId = resolveTargetInstanceId(input.distro);
+      yield* logWslBackendInfo("registering WSL backend with pool", {
+        id: targetId,
+        port: allocatedPort,
+        distro: input.distro ?? null,
+      });
 
-  constructor(private readonly options: DesktopWslBackendOptions) {
-    this.environment = options.environment ?? new DesktopWslEnvironment();
-    this.process = new LocalBackendProcess(options);
-    this.settings = { enabled: true, distro: null, wslOnly: true, ...options.settings };
-    this.state = { ...this.settings, available: false, distros: [], preflightError: null };
-  }
+      const recordRefusal = (reason: string) =>
+        Ref.set(refusedInstanceRef, Option.some(targetId)).pipe(
+          Effect.andThen(Ref.set(preflightErrorRef, Option.some(reason))),
+        );
+      const instance = yield* pool
+        .register({
+          id: targetId,
+          label: Effect.succeed(buildLabel(input.distro)),
+          configResolve: configuration.resolveWsl({ port: allocatedPort, distro: input.distro }),
+          onPreflightFailed: (failure) =>
+            Ref.set(preflightErrorRef, Option.some(failure.reason)).pipe(Effect.as(false)),
+          onStartupFailure: (failure) =>
+            failure.kind === "incompatible-database" ? recordRefusal(failure.reason) : Effect.void,
+          onStateDirOwned: () =>
+            recordRefusal(
+              "Another T3 Code server is using this distro's T3 home, or an older background service is set up for it. Stop that server or pair with it, or try `t3 update` in the distro. If the older launcher cannot update, run `t3 service uninstall` and optionally reinstall with `t3 service install` from a current CLI in the distro. Use `npx t3@latest` if `t3` is missing or outdated, and pass `--base-dir` with the service's T3 home to each command.",
+            ),
+          onReady: () =>
+            Ref.set(refusedInstanceRef, Option.none()).pipe(
+              Effect.andThen(Ref.set(preflightErrorRef, Option.none())),
+            ),
+        })
+        .pipe(
+          Effect.asSome,
+          Effect.catch((error) =>
+            logWslBackendWarning("WSL backend already registered, skipping start", {
+              id: targetId,
+              error: error.message,
+            }).pipe(Effect.as(Option.none<DesktopBackendPool.DesktopBackendInstance>())),
+          ),
+        );
 
-  getWslState(): WslState {
-    return { ...this.state, distros: this.state.distros.map((distro) => ({ ...distro })) };
-  }
-
-  getLinuxRuntime(): LinuxRuntime | null {
-    return this.runtime ? { ...this.runtime } : null;
-  }
-
-  getLocalEnvironmentBootstraps(): LocalEnvironmentBootstrap[] {
-    const bootstrap = this.process.getBootstrap();
-    return bootstrap ? [bootstrap] : [];
-  }
-
-  setWslBackendEnabled(enabled: boolean): Promise<WslState> {
-    return this.reconcile({ enabled });
-  }
-
-  setWslDistro(distro: string | null): Promise<WslState> {
-    return this.reconcile({ distro });
-  }
-
-  setWslOnly(wslOnly: boolean): Promise<WslState> {
-    return this.reconcile({ wslOnly });
-  }
-
-  reconcile(update: Partial<WslSettings> = {}): Promise<WslState> {
-    const epoch = this.epoch;
-    if (update.enabled === false || (update.distro !== undefined && update.distro !== this.settings.distro)) {
-      this.startup?.abort();
-    }
-    return this.serialize(async () => {
-      if (epoch !== this.epoch) return this.getWslState();
-      this.settings = { ...this.settings, ...update };
-      const startup = this.startup = new AbortController();
-      try {
-        await this.applySettings(startup.signal);
-      } catch (error) {
-        if (!startup.signal.aborted) this.state.preflightError = error instanceof Error ? error.message : String(error);
-      } finally {
-        this.startup = undefined;
-      }
-      return this.getWslState();
+      yield* Option.match(instance, {
+        onNone: () => Effect.void,
+        onSome: (registered) => registered.start,
+      });
     });
-  }
 
-  stop(): Promise<void> {
-    this.epoch++;
-    this.startup?.abort();
-    return this.serialize(() => this.process.stop());
-  }
+    const reconcileBody = Effect.gen(function* () {
+      const settings = yield* appSettings.get;
+      if (!settings.localEnvironmentEnabled) return;
+      const existing = yield* findExistingWslInstance;
+      const existingId = Option.map(existing, (instance) => instance.id);
 
-  async toLocalBackendPath(backendId: string, path: string): Promise<string | null> {
-    const active = this.process.getBootstrap();
-    if (!active?.runningDistro || active.id !== backendId || !path || path.includes("\0")) return null;
-    try {
-      const translated = path.startsWith("/") && !path.startsWith("//") ? path
-        : await this.environment.translateWindowsPathToLinux(path, active.runningDistro);
-      return this.process.getBootstrap()?.bootstrapToken === active.bootstrapToken ? translated : null;
-    } catch {
-      return null;
-    }
-  }
+      // In wsl-only mode WSL is already primary; do not start a second backend on the same distro.
+      // Rechecked, not the startup value: WSL installed since launch must start, removed must not.
+      const shouldRun =
+        settings.wslBackendEnabled &&
+        !settings.wslOnly &&
+        (yield* wslEnvironment.recheckAvailability);
+      const targetId = shouldRun
+        ? Option.some(resolveTargetInstanceId(settings.wslDistro))
+        : Option.none<DesktopBackendPool.BackendInstanceId>();
 
-  private serialize<T>(action: () => Promise<T>): Promise<T> {
-    const pending = this.queue.then(action);
-    this.queue = pending.catch(() => undefined);
-    return pending;
-  }
+      if (Option.isNone(targetId) && Option.isNone(existingId)) {
+        return;
+      }
+      if (
+        Option.isSome(targetId) &&
+        Option.isSome(existing) &&
+        targetId.value === existing.value.id
+      ) {
+        const existingInstance = existing.value;
+        const snapshot = yield* existingInstance.snapshot;
+        const isIdle =
+          !snapshot.ready && Option.isNone(snapshot.activePid) && !snapshot.restartScheduled;
+        if (isIdle) {
+          const refused = yield* Ref.get(refusedInstanceRef);
+          if (Option.isSome(refused) && refused.value === existingInstance.id) return;
+          yield* logWslBackendInfo("retrying idle WSL backend", { id: existingInstance.id });
+          yield* Ref.set(preflightErrorRef, Option.none());
+          yield* existingInstance.start;
+        }
+        return;
+      }
 
-  private async applySettings(signal: AbortSignal): Promise<void> {
-    const execOptions = { signal };
-    const active = this.process.getBootstrap();
-    if (!this.settings.enabled || (this.settings.distro !== null &&
-        active?.runningDistro?.toLowerCase() !== this.settings.distro.toLowerCase())) {
-      await this.process.stop();
-      this.runtime = null;
-    }
-    this.state = { ...this.settings, available: false, distros: [], preflightError: null };
-    this.state.available = await this.environment.checkWslAvailability(execOptions);
-    const distros = this.state.distros = this.state.available ? await this.environment.listDistros(execOptions) : [];
-    signal.throwIfAborted();
-    const selected = this.settings.distro !== null
-      ? distros.find((candidate) => candidate.name.toLowerCase() === this.settings.distro!.toLowerCase())
-      : distros.find((candidate) => candidate.version === 2 && candidate.isDefault)
-        ?? distros.find((candidate) => candidate.version === 2);
-    this.state.distro = selected?.name ?? this.settings.distro;
-    if (!this.settings.enabled) return;
-    if (!selected || selected.version !== 2 || selected.name !== active?.runningDistro) {
-      await this.process.stop();
-      this.runtime = null;
-    }
-    if (!this.state.available) throw new Error("WSL is unavailable");
-    if (!selected || selected.version !== 2) throw new Error("Select an installed WSL2 distribution");
-    if (this.process.getBootstrap()) return;
+      yield* Ref.set(preflightErrorRef, Option.none());
+      yield* Ref.set(refusedInstanceRef, Option.none());
 
-    const distro = selected.name;
-    await this.environment.prewarmDistro(distro, execOptions);
-    const runtime = this.runtime = await this.environment.probeLinuxRuntime(distro, execOptions);
-    signal.throwIfAborted();
-    // Agent CLIs are optional for browsing existing workspaces and local history.
-    if (!runtime.nodeSupported || !runtime.node) throw new Error(`Install Node.js 24 or later in ${distro}`);
-    const node = runtime.node;
-    const serverEntry = await this.options.resolveServerEntry(distro, runtime, signal);
-    signal.throwIfAborted();
-    const id = `wsl:${distro.toLowerCase()}`;
-    await this.process.start({ id, label: distro, kind: "wsl", runningDistro: distro }, (launchId) =>
-      (this.options.launch ?? launchWsl)(buildWslServerLaunchArgs({
-        distro, node, serverEntry, hoaHome: runtime.hoaHome,
-        env: { PATH: runtime.path, HOA_DESKTOP_LAUNCH_ID: launchId },
-      }), distro, node, launchId),
-    signal, (error) => { this.state.preflightError = error.message; });
-  }
-}
+      if (Option.isSome(existingId)) {
+        yield* logWslBackendInfo("tearing down WSL backend", { id: existingId.value });
+        yield* stopExisting(existingId.value);
+      }
+
+      if (Option.isSome(targetId)) {
+        // Pre-warm WSL so readiness cannot race its cold start.
+        yield* wslEnvironment.preWarm(settings.wslDistro);
+        yield* startNew({ distro: settings.wslDistro });
+      }
+    });
+
+    const reconcile = reconcileMutex
+      .withPermits(1)(reconcileBody)
+      .pipe(
+        Effect.catchCause((cause) =>
+          logWslBackendWarning("reconcile failed", { cause: Cause.pretty(cause) }),
+        ),
+        Effect.withSpan("desktop.wslBackend.reconcile"),
+      );
+
+    return DesktopWslBackend.of({
+      reconcile,
+      lastPreflightError: Ref.get(preflightErrorRef),
+    });
+  }),
+);

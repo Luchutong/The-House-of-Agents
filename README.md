@@ -1,108 +1,123 @@
-# The House of Agents
+<p align="center">
+  <a href="https://t3.codes">
+    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
+  </a>
+</p>
 
-面向 CTF 比赛的人机协作工作台。在 Windows 桌面上管理多个并行任务，在本机 WSL2 中隔离运行 Agent、终端与 MCP 服务。任意普通 Linux 文件夹都可以直接成为工作区，无需初始化 Git 仓库。
+<h1 align="center">T3 Code</h1>
 
-**当前状态：可运行的初版 Demo 已完成，涵盖设计文档第 8 节全部 9 项端到端验收场景。**
+<p align="center">The open-source control plane for coding agents.</p>
 
-## 工程结构
+<p align="center">
+  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
+  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
+  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
+  <a href="https://app.t3.codes">Web</a> ·
+  <a href="./docs/README.md">Docs</a> ·
+  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
+</p>
 
-```text
-The-House-of-Agents/
-├── packages/
-│   ├── contracts/          # 领域模型、协议兼容性矩阵、WSL/REST/WS 共享契约
-│   └── agent-runtime/      # 工作区路径隔离、AES-256-GCM 本地密钥库、MCP 审计、
-│                           # Claude Code / Codex 原生传输适配器、独立 PTY 终端与兼容性探测
-├── apps/
-│   ├── server/             # WSL2/Linux 本地后端（Node 24 + 内置 node:sqlite + WS）
-│   ├── web/                # 独立品牌暗色 CTF 工作台 UI（React + Tailwind + xterm.js）
-│   └── desktop/            # Windows Electron 壳层与 WSL2 后端桥接（发行版发现、路径转换、HMAC 就绪校验）
-├── tests/
-│   └── acceptance/         # 9 项端到端验收测试与本地环回模型/MCP 夹具
-└── docs/
-    └── design.md           # 首版架构设计与验收标准
-```
+<p align="center">
+  <a href="https://t3.codes">
+    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
+  </a>
+</p>
 
-## 快速启动（桌面端）
+T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
 
-环境要求：Windows 11 + WSL2（Node.js `>= 24`、`pnpm 10+`，以及已安装的 `claude` / `codex` CLI）。
+It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, T3 Code can control it.
 
-### 方式一：Windows 原生桌面程序（推荐）
+## What you get
 
-```bash
-# 安装依赖、全量构建并打包 Windows x64 便携桌面端
-pnpm install
-pnpm desktop:package:win
-```
+- **Your subscriptions.** T3 Code does not resell tokens. It drives the agents you are already signed in to.
+- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
+- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
+- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
+- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
+- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
+- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
 
-打包完成后，在 Windows 资源管理器中打开以下目录并直接双击 **`The House of Agents.exe`**（也可将整个目录复制到 Windows 本地盘运行）：
+## Install
 
-```text
-apps/desktop/release/The House of Agents-win32-x64/The House of Agents.exe
-```
+### Desktop app
 
-程序启动后会自动发现本机 WSL2 发行版、将内置的零依赖后端包部署并做 SHA-256 校验，通过 HMAC-SHA256 就绪握手后直接进入原生桌面工作台，无需浏览器。
+[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
 
-### 方式二：在 WSL2 内直接弹出桌面窗口（WSLg）
+| Platform       | Command                                                              |
+| -------------- | -------------------------------------------------------------------- |
+| macOS          | `brew install --cask t3-code`                                        |
+| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
+| Arch Linux     | `yay -S t3code-bin`                                                  |
+| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
+| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
 
-```bash
-pnpm build
-pnpm desktop
-```
+If you haven't added the Extras bucket, run `scoop bucket add extras` before installing with Scoop.
 
-### 方式三：纯本地后端 / 前端开发调试
+### Command line
 
-```bash
-# 仅启动本地后端（127.0.0.1:4177）
-pnpm start
-
-# 或前后端分离热重载调试
-pnpm dev:server
-pnpm dev:web
-```
-
-启动桌面端后的使用流程：
-
-1. 点击右上角**设置**：在**模型连接**中添加自定义 API 地址、协议（`Anthropic Messages` / `OpenAI Responses` / `OpenAI Chat Completions`）、模型 ID 与 API Key，可点击**兼容性测试**用合成消息与无副作用探针工具验证连接。
-2. 在**MCP 资源库**登记所需 MCP 服务（仅登记，默认不启动也不自动注入）。
-3. 在左侧栏创建比赛分组或直接创建普通 Linux 目录工作区，按需开启该工作区允许的 MCP，或在单会话输入栏临时增减 MCP、切换 Agent 与模型。
-4. 通过右上角全局审批入口集中处理多工作区并发的人工确认请求，并在底部折叠面板中使用按工作区隔离的交互式终端。
-
-### 开发模式
+This installs the `t3` command. Run `t3` to start the server and open the web app.
 
 ```bash
-# 分别启动后端与 Vite 前端热重载
-pnpm dev:server
-pnpm dev:web
+curl -fsSL https://t3.codes/install.sh | sh
 ```
 
-## 验证与测试
+On Windows, in PowerShell:
 
-```bash
-# 类型检查与全量构建
-pnpm typecheck
-pnpm build
-
-# 单元测试（agent-runtime + desktop WSL bridge + server）
-pnpm test
-
-# 全部 9 项端到端验收测试（联动本机 claude / codex CLI 与本地环回 mock 模型/MCP）
-pnpm test:acceptance
+```powershell
+irm https://t3.codes/install.ps1 | iex
 ```
 
-## 首版边界
+To try it once without an install, run `npx t3@latest`.
 
-| 方面 | 实现状态 |
-| --- | --- |
-| 工作台联网 | 仅绑定本机环回地址并要求本地令牌认证；无工作台账户、订阅、云同步、远程控制、遥测或后台更新 |
-| 模型连接 | 通过本地加密密钥库管理 API Key，直连用户指定的兼容端点（Claude Code → Anthropic Messages，Codex → OpenAI Responses）；密钥不写入配置、SQLite 或日志 |
-| 工具隔离 | MCP 集中登记、工作区白名单授权、会话临时覆盖不外泄；启动前及运行态双层核验，拦截项目目录未授权自动发现配置（`.mcp.json`、`.claude/settings*.json`、`.codex/config.toml`） |
-| 进程与目录隔离 | 独立 `CODEX_HOME` / `CLAUDE_CONFIG_DIR`、独立子进程与终端、关闭工作区自动回收 PID；同一 Linux 用户下的文件访问仍受系统权限约束，容器级隔离留待后续版本 |
+### Phone
 
-工作台本身不发起外部联网请求；发给用户配置外部模型的消息、选中文件内容和工具结果，以及显式启用的联网工具通信，由用户自行控制。
+Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
 
-## 设计文档与上游致谢
+### Sign in to an agent
 
-- [阅读首版设计与验收标准](docs/design.md)
-- [第三方许可与致谢](THIRD_PARTY_NOTICES.md)
+T3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
 
-本项目参考并借鉴了 [T3 Code](https://github.com/pingdotgg/t3code)（MIT 许可）的 WSL2 后端桥接与 Agent 适配器架构，以及 [CC Switch](https://github.com/farion1231/cc-switch) 的模型管理交互设计。本项目独立维护，使用独立品牌与界面设计，与上述项目无官方关联。
+[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install T3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
+
+## "Wait, what are you selling me?"
+
+Nothing. We built T3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
+
+We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
+
+## Documentation
+
+- [Install and first run](./docs/user/install.md)
+- [Remote access from a phone or another machine](./docs/user/remote-access.md)
+- [Permission modes](./docs/user/permission-modes.md)
+- [Source control](./docs/user/source-control.md)
+- [Connect outside agents over MCP](./docs/user/outside-agents.md)
+- [FAQ](./docs/user/faq.md)
+
+[All docs](./docs/README.md) has the full list.
+
+## Contributing
+
+We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
+
+- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
+- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
+- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
+- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
+
+## License
+
+The source code in this repository is licensed under the [MIT License](./LICENSE).
+
+## Trademarks and forks
+
+The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
+
+If you fork, redistribute, or build on T3 Code's source code:
+
+- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
+- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
+
+Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
+
+See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.

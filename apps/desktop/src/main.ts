@@ -1,475 +1,289 @@
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { access, readFile, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, screen, session, shell, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
-import type { DesktopBridgeApi, DesktopNotificationBadgeRequest, WslState } from "@hoa/contracts";
-import { LocalBackendProcess } from "./LocalBackendProcess.js";
-import { DesktopWslBackend } from "./wsl/DesktopWslBackend.js";
-import { DesktopWslEnvironment } from "./wsl/DesktopWslEnvironment.js";
-import { prepareLocalServerTree } from "./wsl/DesktopWslServerTree.js";
-import { linuxPathToUncPath, linuxPathToWindowsHostPath } from "./wsl/wslPathParsing.js";
+import * as MacPermissions from "./permissions/MacPermissions.ts";
+import { handleStdioError } from "./app/stdioErrors.ts";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const setupUrl = "hoa://setup/";
-const workbenchUrl = "hoa://workbench/";
-const windows = process.platform === "win32";
-const linux = process.platform === "linux";
-const linuxBackend = new LocalBackendProcess();
-const linuxStartup = new AbortController();
-const linuxWslState: WslState = {
-  enabled: false, available: false, distro: null, wslOnly: false, distros: [], preflightError: null,
-};
-let window: BrowserWindow | null = null;
-let linuxError: string | null = null;
-let linuxStart: Promise<void> | undefined;
-let quitting = false;
-let activeRunningCount = 0;
-let windowStateTimer: NodeJS.Timeout | undefined;
-
-interface PersistedWindowState {
-  x?: number;
-  y?: number;
-  width: number;
-  height: number;
-  isMaximized?: boolean;
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", handleStdioError);
 }
 
-function windowStatePath(): string {
-  return join(app.getPath("userData"), "window-state.json");
-}
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Version output must flush before Electron exits, without acquiring the runtime.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 
-async function loadWindowState(): Promise<PersistedWindowState> {
-  const fallback: PersistedWindowState = { width: 1400, height: 900 };
+import * as Electron from "electron";
+
+import * as NetService from "@t3tools/shared/Net";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { WindowsPathRegistry, makeWindowsPathReader } from "@t3tools/shared/shell";
+
+import * as DesktopIpc from "./ipc/DesktopIpc.ts";
+import * as ElectronApp from "./electron/ElectronApp.ts";
+import * as ElectronDialog from "./electron/ElectronDialog.ts";
+import * as ElectronMenu from "./electron/ElectronMenu.ts";
+import * as ElectronPowerMonitor from "./electron/ElectronPowerMonitor.ts";
+import * as ElectronProtocol from "./electron/ElectronProtocol.ts";
+import * as ElectronSafeStorage from "./electron/ElectronSafeStorage.ts";
+import * as ElectronShell from "./electron/ElectronShell.ts";
+import * as ElectronTheme from "./electron/ElectronTheme.ts";
+import * as ElectronUpdater from "./electron/ElectronUpdater.ts";
+import * as ElectronWindow from "./electron/ElectronWindow.ts";
+import * as DesktopApp from "./app/DesktopApp.ts";
+import * as DesktopAppActivation from "./app/DesktopAppActivation.ts";
+import * as DesktopWebLinks from "./app/DesktopWebLinks.ts";
+import * as DesktopAppIdentity from "./app/DesktopAppIdentity.ts";
+import * as DesktopConnectionCatalogStore from "./app/DesktopConnectionCatalogStore.ts";
+import * as DesktopClerk from "./app/DesktopClerk.ts";
+import * as DesktopCustomFrontend from "./app/DesktopCustomFrontend.ts";
+import * as DesktopCliCommand from "./app/DesktopCliCommand.ts";
+import * as DesktopApplicationMenu from "./window/DesktopApplicationMenu.ts";
+import * as DesktopAssets from "./app/DesktopAssets.ts";
+import * as DesktopClockFormat from "./app/DesktopClockFormat.ts";
+import * as DesktopPrimaryPaste from "./app/DesktopPrimaryPaste.ts";
+import * as DesktopBackendConfiguration from "./backend/DesktopBackendConfiguration.ts";
+import * as DesktopBackendPool from "./backend/DesktopBackendPool.ts";
+import * as DesktopLocalEnvironmentAuth from "./backend/DesktopLocalEnvironmentAuth.ts";
+import * as DesktopNetworkInterfaces from "./backend/DesktopNetworkInterfaces.ts";
+import * as DesktopEnvironment from "./app/DesktopEnvironment.ts";
+import * as DesktopManagedPolicy from "./app/DesktopManagedPolicy.ts";
+import * as DesktopLifecycle from "./app/DesktopLifecycle.ts";
+import * as DesktopLinuxUrlHandler from "./app/DesktopLinuxUrlHandler.ts";
+import * as DesktopShutdown from "./app/DesktopShutdown.ts";
+import * as DesktopObservability from "./app/DesktopObservability.ts";
+import * as DesktopServerExposure from "./backend/DesktopServerExposure.ts";
+import * as DesktopClientSettings from "./settings/DesktopClientSettings.ts";
+import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
+import * as DesktopSnapShot from "./snapShot/DesktopSnapShot.ts";
+import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
+import * as DesktopPreReadyFileSystem from "./app/DesktopPreReadyFileSystem.ts";
+import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
+import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
+import * as DesktopSshEnvironment from "./ssh/DesktopSshEnvironment.ts";
+import * as DesktopSshPasswordPrompts from "./ssh/DesktopSshPasswordPrompts.ts";
+import * as DesktopState from "./app/DesktopState.ts";
+import * as DesktopLegacyLocalStorage from "./app/DesktopLegacyLocalStorage.ts";
+import * as DesktopTelemetryPublisher from "./telemetry/DesktopTelemetryPublisher.ts";
+import * as DesktopRendererHistory from "./telemetry/DesktopRendererHistory.ts";
+import * as DesktopUpdatePolicy from "./updates/DesktopUpdatePolicy.ts";
+import * as DesktopUpdates from "./updates/DesktopUpdates.ts";
+import * as BrowserImport from "./preview/BrowserImport/BrowserImport.ts";
+import * as LinuxBrowserSecret from "./preview/BrowserImport/LinuxBrowserSecret.ts";
+import * as AppleSpeech from "./speech/AppleSpeech.ts";
+import * as BrowserSession from "./preview/BrowserSession.ts";
+import * as DesktopBrowserHost from "./preview/DesktopBrowserHost.ts";
+import * as LoopbackTunnel from "./preview/LoopbackTunnel.ts";
+import * as PreviewManager from "./preview/Manager.ts";
+import * as PreviewPasskeys from "./preview/Passkeys.ts";
+import * as DesktopWindow from "./window/DesktopWindow.ts";
+import * as DesktopWslBackend from "./wsl/DesktopWslBackend.ts";
+import * as DesktopWslEnvironment from "./wsl/DesktopWslEnvironment.ts";
+import * as DesktopWslServerTree from "./wsl/DesktopWslServerTree.ts";
+
+if (process.argv.includes("--version")) {
   try {
-    const raw = JSON.parse(await readFile(windowStatePath(), "utf8")) as Partial<PersistedWindowState>;
-    const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? Math.max(960, Math.min(3840, Math.round(raw.width))) : fallback.width;
-    const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? Math.max(640, Math.min(2160, Math.round(raw.height))) : fallback.height;
-    const isMaximized = raw.isMaximized === true;
-    if (typeof raw.x === "number" && Number.isFinite(raw.x) && typeof raw.y === "number" && Number.isFinite(raw.y)) {
-      const bounds = { x: Math.round(raw.x), y: Math.round(raw.y), width, height };
-      const display = screen.getDisplayMatching(bounds);
-      const area = display.workArea;
-      const visibleX = bounds.x < area.x + area.width - 80 && bounds.x + bounds.width > area.x + 80;
-      const visibleY = bounds.y < area.y + area.height - 60 && bounds.y + bounds.height > area.y + 40;
-      if (visibleX && visibleY) return { ...bounds, isMaximized };
-    }
-    return { width, height, isMaximized };
-  } catch {
-    return fallback;
+    NodeFS.writeSync(process.stdout.fd, `${Electron.app.getVersion()}\n`);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "EPIPE") throw error;
   }
+  Electron.app.exit(0);
 }
 
-function saveWindowState(): void {
-  clearTimeout(windowStateTimer);
-  windowStateTimer = undefined;
-  if (!window || window.isDestroyed()) return;
-  const isMaximized = window.isMaximized();
-  const bounds = window.getNormalBounds();
-  try {
-    writeFileSync(windowStatePath(), JSON.stringify({ ...bounds, isMaximized }), "utf8");
-  } catch { /* The next launch can fall back to the default geometry. */ }
-}
-
-function scheduleSaveWindowState(): void {
-  clearTimeout(windowStateTimer);
-  windowStateTimer = setTimeout(saveWindowState, 300);
-}
-
-function confirmQuit(): boolean {
-  if (!window || activeRunningCount <= 0) return true;
-  return dialog.showMessageBoxSync(window, {
-    type: "warning",
-    title: "确认退出 The House of Agents",
-    message: `当前有 ${activeRunningCount} 个 Agent 会话正在运行`,
-    detail: "退出后正在执行的 Agent 进程将被中止。确认要退出吗？",
-    buttons: ["继续运行", "强制退出"],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  }) === 1;
-}
-
-protocol.registerSchemesAsPrivileged([
-  { scheme: "hoa", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
-]);
-
-function assetRoot(kind: "server" | "web"): string {
-  const override = process.env[kind === "server" ? "HOA_DESKTOP_SERVER_DIR" : "HOA_DESKTOP_WEB_DIR"];
-  if (override) return resolve(override);
-  if (app.isPackaged) return join(process.resourcesPath, kind);
-  if (kind === "server") return join(here, "server-bundle");
-  return resolve(here, "../../", kind, "dist");
-}
-
-const environment = new DesktopWslEnvironment();
-const wsl = windows ? new DesktopWslBackend({
-  environment,
-  async resolveServerEntry(distro, _runtime, signal) {
-    const source = assetRoot("server");
-    const entryPath = join(source, "bin.js");
-    await access(entryPath);
-    const digest = createHash("sha256").update(await readFile(entryPath)).digest("hex").slice(0, 10);
-    const treeVersion = process.env.HOA_DESKTOP_SERVER_VERSION ?? `${app.getVersion()}-${digest}`;
-    const tree = await prepareLocalServerTree(source, app.getPath("userData"), treeVersion);
-    signal.throwIfAborted();
-    const path = await environment.translateWindowsPathToLinux(join(tree, "bin.js"), distro, { signal });
-    if (!path) throw new Error("The staged server bundle is not accessible from WSL");
-    return path;
-  },
-}) : null;
-
-function getBootstraps() {
-  if (wsl) return wsl.getLocalEnvironmentBootstraps();
-  const local = linuxBackend.getBootstrap();
-  return local ? [local] : [];
-}
-
-function startBackend(): Promise<void> {
-  if (quitting) return Promise.resolve();
-  if (wsl) return wsl.reconcile().then(() => undefined);
-  if (!linux || linuxBackend.getBootstrap()) return Promise.resolve();
-  linuxStart ??= (async () => {
-    linuxError = null;
-    try {
-      const entry = join(assetRoot("server"), "bin.js");
-      await access(entry);
-      await linuxBackend.stop();
-      await linuxBackend.start({ id: "local", label: "Linux", kind: "local", runningDistro: null }, () => ({
-        child: spawn(process.env.HOA_DESKTOP_NODE ?? "node", [entry, "--bootstrap-fd", "0"], {
-          cwd: process.env.HOME || app.getPath("home"), stdio: "pipe",
-        }),
-      }), linuxStartup.signal, (error) => { linuxError = error.message; });
-    } catch (error) {
-      linuxError = error instanceof Error ? error.message : String(error);
-    }
-  })().finally(() => { linuxStart = undefined; });
-  return linuxStart;
-}
-
-function installRendererProtocol(): void {
-  const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-    "font-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:* ws://127.0.0.1:*; " +
-    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
-  protocol.handle("hoa", async (request) => {
-    const url = new URL(request.url);
-    if (request.method !== "GET" || url.username || url.password || url.port) return new Response(null, { status: 403 });
-    const root = url.host === "setup" ? join(here, "setup") : url.host === "workbench" ? assetRoot("web") : null;
-    if (!root) return new Response(null, { status: 404 });
-    try {
-      const asset = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname).slice(1);
-      const path = resolve(root, asset);
-      const fromRoot = relative(root, path);
-      if (!fromRoot || fromRoot === ".." || fromRoot.startsWith(".." + sep) || isAbsolute(fromRoot)) {
-        return new Response(null, { status: 403 });
-      }
-      const file = await net.fetch(pathToFileURL(path).href);
-      const headers = new Headers(file.headers);
-      headers.set("Content-Security-Policy", csp);
-      headers.set("Referrer-Policy", "no-referrer");
-      headers.set("X-Content-Type-Options", "nosniff");
-      return new Response(file.body, { status: file.status, headers });
-    } catch {
-      return new Response("Local desktop asset is unavailable", { status: 404 });
-    }
-  });
-}
-
-function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent, setupOnly = false): boolean {
-  const frame = event.senderFrame;
-  return Boolean(window && event.sender === window.webContents && frame && frame === event.sender.mainFrame &&
-    (frame.url === setupUrl || (!setupOnly && frame.url === workbenchUrl)) && !quitting);
-}
-
-async function openWorkbench(): Promise<void> {
-  if (!window || !getBootstraps().length) throw new Error("The local backend is not ready");
-  await access(join(assetRoot("web"), "index.html"));
-  await window.loadURL(workbenchUrl);
-}
-
-function installIpc(): void {
-  const handle = (name: string, action: (...args: unknown[]) => unknown, setupOnly = false) => {
-    ipcMain.handle(`hoa:${name}`, (event, ...args) => {
-      if (!trustedSender(event, setupOnly)) throw new Error("Untrusted desktop frame");
-      return action(...args);
+const layerDesktopEnvironment = Layer.unwrap(
+  Effect.gen(function* () {
+    const metadata = yield* Effect.service(ElectronApp.ElectronApp).pipe(
+      Effect.flatMap((app) => app.metadata),
+    );
+    const platform = yield* HostProcess.Platform;
+    const processArch = yield* HostProcess.Architecture;
+    return DesktopEnvironment.layer({
+      dirname: __dirname,
+      homeDirectory: NodeOS.homedir(),
+      platform,
+      processArch,
+      ...metadata,
     });
-  };
-  const hostPathFor = async (request: unknown): Promise<string> => {
-    if (!request || typeof request !== "object" || Array.isArray(request) ||
-        !("path" in request) || typeof request.path !== "string" || !request.path.trim() || request.path.includes("\0")) {
-      throw new TypeError("Invalid path request");
-    }
-    const { path } = request;
-    if (wsl) {
-      const distro = wsl.getWslState().distro;
-      const runtime = wsl.getLinuxRuntime();
-      const homeDir = runtime?.homeDir ?? (runtime ? posix.dirname(runtime.hoaHome) : undefined);
-      const expandedLinux = homeDir?.startsWith("/") && (path === "~" || path.startsWith("~/"))
-        ? homeDir + path.slice(1)
-        : path;
-      if (distro && expandedLinux.startsWith("/") && !expandedLinux.includes("\\") && !expandedLinux.split("/").includes("..")) {
-        const mapped = await environment.translateLinuxPathToWindows(posix.normalize(expandedLinux), distro, { timeout: 3_000 })
-          .catch(() => null);
-        if (mapped) return mapped;
-      }
-      return linuxPathToWindowsHostPath(path, distro ?? "", homeDir);
-    }
-    if (path === "~") return app.getPath("home");
-    if (path.startsWith("~/")) return join(app.getPath("home"), path.slice(2));
-    return resolve(path);
-  };
-  const openHostPath = async (path: string): Promise<void> => {
-    const error = await shell.openPath(path);
-    if (error) throw new Error(error);
-  };
-  const methods: Record<Exclude<keyof DesktopBridgeApi, "getLocalEnvironmentBootstraps">, (...args: unknown[]) => unknown> = {
-    getWslState: () => wsl?.getWslState() ?? linuxWslState,
-    setWslBackendEnabled: (enabled) => {
-      if (typeof enabled !== "boolean") throw new TypeError("Expected a boolean");
-      return updateWsl(() => wsl?.setWslBackendEnabled(enabled));
-    },
-    setWslDistro: (distro) => {
-      if (distro !== null && (typeof distro !== "string" || !distro.trim() || /[\0\\/]/.test(distro))) {
-        throw new TypeError("Expected a WSL distribution name or null");
-      }
-      return updateWsl(() => wsl?.setWslDistro(distro));
-    },
-    setWslOnly: (wslOnly) => {
-      if (typeof wslOnly !== "boolean") throw new TypeError("Expected a boolean");
-      return updateWsl(() => wsl?.setWslOnly(wslOnly));
-    },
-    async pickFolder(defaultPath) {
-      if (defaultPath !== undefined && (typeof defaultPath !== "string" || defaultPath.includes("\0"))) {
-        throw new TypeError("Invalid default folder");
-      }
-      const distro = wsl?.getWslState().distro;
-      const runtime = wsl?.getLinuxRuntime();
-      let initial = defaultPath;
-      if (distro && (initial?.startsWith("/") || (!initial && runtime))) {
-        initial = linuxPathToUncPath(initial ?? runtime!.hoaHome, distro);
-      }
-      const result = await dialog.showOpenDialog(window!, { defaultPath: initial, properties: ["openDirectory"] });
-      return result.canceled ? null : result.filePaths[0] ?? null;
-    },
-    toLocalBackendPath(request) {
-      if (!request || typeof request !== "object" || !("backendId" in request) || !("path" in request) ||
-          typeof request.backendId !== "string" || typeof request.path !== "string" || request.path.includes("\0")) {
-        return null;
-      }
-      if (wsl) return wsl.toLocalBackendPath(request.backendId, request.path);
-      return linuxBackend.getBootstrap()?.id === request.backendId && isAbsolute(request.path) ? request.path : null;
-    },
-    async revealInExplorer(request) {
-      const hostPath = await hostPathFor(request);
-      const openDirectory = (request as { openDirectory?: unknown }).openDirectory;
-      if (openDirectory !== undefined && typeof openDirectory !== "boolean") throw new TypeError("Expected a boolean");
-      if (openDirectory) {
-        const isDir = await stat(hostPath).then(info => info.isDirectory(), () => false);
-        if (isDir) {
-          await openHostPath(hostPath);
-          return;
-        }
-      }
-      shell.showItemInFolder(hostPath);
-    },
-    async openPathInOs(request) {
-      await openHostPath(await hostPathFor(request));
-    },
-    async openExternal(url) {
-      if (typeof url !== "string") throw new TypeError("Expected an HTTP or HTTPS URL");
-      const parsed = new URL(url);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new TypeError("Expected an HTTP or HTTPS URL");
-      await shell.openExternal(parsed.toString());
-    },
-    setNotificationBadge(request) {
-      if (!window || window.isDestroyed()) return;
-      const payload = request as Partial<DesktopNotificationBadgeRequest> | null;
-      const count = typeof payload?.count === "number" && Number.isFinite(payload.count) ? Math.max(0, Math.floor(payload.count)) : 0;
-      const dataUrl = typeof payload?.dataUrl === "string" && payload.dataUrl.startsWith("data:image/png;base64,") ? payload.dataUrl : null;
-      if (windows) {
-        if (count > 0 && dataUrl) {
-          const icon = nativeImage.createFromDataURL(dataUrl);
-          window.setOverlayIcon(icon.isEmpty() ? null : icon, `${count} 条未读或待处理通知`);
-        } else {
-          window.setOverlayIcon(null, "");
-        }
-      } else if (process.platform === "darwin" && app.dock) {
-        app.dock.setBadge(count > 0 ? (count > 9 ? "9+" : String(count)) : "");
-      }
-    },
-    focusWindow() {
-      if (!window || window.isDestroyed()) return;
-      if (window.isMinimized()) window.restore();
-      if (!window.isVisible()) window.show();
-      window.focus();
-    },
-    requestWindowClose() { window?.close(); },
-    setActiveRunningCount(count) {
-      activeRunningCount = typeof count === "number" && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-    },
-  };
-  for (const [name, method] of Object.entries(methods)) handle(name, method);
+  }),
+);
 
-  // The web client discovers the authenticated backend synchronously on load.
-  ipcMain.on("hoa:getLocalEnvironmentBootstraps", (event) => {
-    event.returnValue = trustedSender(event) ? getBootstraps() : [];
-  });
-  handle("getSetupStatus", async () => {
-    const error = wsl?.getWslState().preflightError ?? linuxError ?? (!windows && !linux ? "Unsupported desktop platform" : null);
-    const rendererMissing = !await access(join(assetRoot("web"), "index.html")).then(() => true, () => false);
-    return {
-      platform: process.platform,
-      runtime: wsl?.getLinuxRuntime() ?? null,
-      error: error ?? (rendererMissing ? "找不到工作台构建产物。" : null),
-      canOpen: !rendererMissing && getBootstraps().length > 0,
-    };
-  }, true);
-  handle("retryBackend", startBackend, true);
-  handle("openWorkbench", () => {
-    // Navigation destroys the invoking frame. Let its IPC response return first.
-    setImmediate(() => { void openWorkbench().catch(() => undefined); });
-  }, true);
-}
-
-async function updateWsl(action: () => Promise<WslState> | undefined): Promise<WslState> {
-  const previousToken = getBootstraps()[0]?.bootstrapToken;
-  const state = await action() ?? linuxWslState;
-  if (window?.webContents.getURL() === workbenchUrl && getBootstraps()[0]?.bootstrapToken !== previousToken) {
-    setImmediate(() => {
-      void openWorkbench().catch(() => window?.loadURL(setupUrl)).catch(console.error);
+const layerDesktopSshEnvironment = Layer.unwrap(
+  Effect.gen(function* () {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const env = yield* HostProcess.Environment;
+    return DesktopSshEnvironment.layer({
+      // Per connect: the login shell's environment is installed after this layer is built.
+      resolveCliRunner: Effect.sync(() =>
+        DesktopSshEnvironment.resolveDesktopSshCliRunner(environment, env),
+      ),
+      resolveLauncherId: yield* Effect.cached(
+        DesktopSshEnvironment.readOrCreateLauncherId(
+          environment.path.join(environment.stateDir, "ssh-launcher-id"),
+        ).pipe(
+          Effect.provide(
+            yield* Effect.context<FileSystem.FileSystem | SecureRandom.SecureRandom>(),
+          ),
+        ),
+      ),
     });
-  }
-  return state;
-}
+  }),
+);
 
-async function createWindow(): Promise<void> {
-  const titleBarOptions: Partial<Electron.BrowserWindowConstructorOptions> = windows
-    ? {
-        titleBarStyle: "hidden",
-        titleBarOverlay: {
-          color: "#00000000",
-          symbolColor: "#a1a1aa",
-          height: 42,
-        },
-        autoHideMenuBar: true,
-      }
-    : process.platform === "darwin"
-      ? {
-          titleBarStyle: "hiddenInset",
-          trafficLightPosition: { x: 14, y: 14 },
-        }
-      : {
-          autoHideMenuBar: true,
-        };
+const layerElectron = Layer.mergeAll(
+  ElectronApp.layer,
+  ElectronDialog.layer,
+  ElectronMenu.layer,
+  ElectronPowerMonitor.layer,
+  ElectronProtocol.layer,
+  ElectronSafeStorage.layer,
+  ElectronShell.layer,
+  ElectronTheme.layer,
+  ElectronUpdater.layer,
+  ElectronWindow.layer,
+  DesktopIpc.layer(Electron.ipcMain).pipe(Layer.provide(ElectronWindow.layer)),
+);
 
-  const persisted = await loadWindowState();
-  window = new BrowserWindow({
-    width: persisted.width,
-    height: persisted.height,
-    ...(persisted.x !== undefined && persisted.y !== undefined ? { x: persisted.x, y: persisted.y } : {}),
-    minWidth: 960,
-    minHeight: 640,
-    backgroundColor: "#0a0a0a",
-    icon: join(here, "icon.png"),
-    title: "The House of Agents",
-    ...titleBarOptions,
-    webPreferences: {
-      preload: join(here, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webviewTag: false,
-    },
-  });
-  if (persisted.isMaximized) window.maximize();
-  window.on("resize", scheduleSaveWindowState);
-  window.on("move", scheduleSaveWindowState);
-  window.on("maximize", scheduleSaveWindowState);
-  window.on("unmaximize", scheduleSaveWindowState);
-  window.on("close", (event) => {
-    if (!quitting && !confirmQuit()) {
-      event.preventDefault();
-      return;
-    }
-    saveWindowState();
-  });
-  const contents = window.webContents;
-  contents.on("before-input-event", (event, input) => {
-    if (input.type === "keyDown" && (input.control || input.meta) && input.shift && input.key.toLowerCase() === "i") {
-      contents.toggleDevTools();
-      event.preventDefault();
+const layerDesktopFoundation = Layer.mergeAll(
+  MacPermissions.layer,
+  DesktopManagedPolicy.layer,
+  DesktopState.layer,
+  DesktopShutdown.layer,
+  DesktopLegacyLocalStorage.layer,
+  DesktopAppSettings.layer,
+  DesktopClientSettings.layer,
+  DesktopConnectionCatalogStore.layer.pipe(Layer.provideMerge(DesktopSavedEnvironments.layer)),
+  DesktopAssets.layer,
+  DesktopPrimaryPaste.layer,
+  DesktopClockFormat.layer,
+  DesktopObservability.layer,
+  DesktopRendererHistory.layer,
+  AppleSpeech.layer,
+).pipe(Layer.provideMerge(layerDesktopEnvironment));
 
-    }
-  });
-  contents.setWindowOpenHandler(() => ({ action: "deny" }));
-  contents.on("will-navigate", (event) => event.preventDefault());
-  contents.on("will-frame-navigate", (event) => event.preventDefault());
-  contents.on("will-redirect", (event) => event.preventDefault());
-  contents.on("will-attach-webview", (event) => event.preventDefault());
-  window.on("closed", () => {
-    if (windowStateTimer) {
-      clearTimeout(windowStateTimer);
-      windowStateTimer = undefined;
-    }
-    window = null;
-  });
-  await window.loadURL(setupUrl);
-  await startBackend();
-  if (!quitting && getBootstraps().length) {
-    await openWorkbench().catch(() => undefined);
-  }
-}
+const layerDesktopSsh = layerDesktopSshEnvironment.pipe(
+  Layer.provideMerge(DesktopSshPasswordPrompts.layer()),
+);
 
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-} else {
-  app.on("second-instance", () => {
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
-  });
-  app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", (event) => {
-    if (quitting) return;
-    event.preventDefault();
-    if (!confirmQuit()) return;
-    saveWindowState();
-    quitting = true;
-    linuxStartup.abort();
-    void (async () => {
-      await linuxStart;
-      await (wsl ? wsl.stop() : linuxBackend.stop());
-    })().catch(console.error).finally(() => app.quit());
-  });
-  void app.whenReady().then(async () => {
-    await session.defaultSession.setProxy({ mode: "direct" });
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-      callback(permission === "notifications" && webContents.getURL() === workbenchUrl);
-    });
-    session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-      return permission === "notifications" && requestingOrigin === "hoa://workbench";
-    });
-    installRendererProtocol();
-    installIpc();
-    if (windows) {
-      Menu.setApplicationMenu(null);
-    } else {
-      Menu.setApplicationMenu(Menu.buildFromTemplate([
-        { label: "工作台", submenu: [
-          { label: "本地环境", click: () => { void window?.loadURL(setupUrl).catch(console.error); } },
-          { label: "打开工作台", click: () => { void openWorkbench().catch(() => undefined); } },
-          { type: "separator" },
-          { label: "切换开发者工具", accelerator: "CmdOrCtrl+Shift+I", click: () => { window?.webContents.toggleDevTools(); } },
-          { type: "separator" },
-          { label: "退出", click: () => app.quit() },
-        ] },
-        { label: "编辑", role: "editMenu" },
-      ]));
-    }
-    await createWindow();
-  }).catch((error) => {
-    dialog.showErrorBox("The House of Agents", String(error));
-    app.quit();
-  });
-}
+const layerDesktopServerExposure = DesktopServerExposure.layer.pipe(
+  Layer.provideMerge(DesktopNetworkInterfaces.layer),
+  Layer.provideMerge(layerDesktopFoundation),
+);
+
+const layerDesktopPreview = PreviewManager.layer.pipe(
+  Layer.provideMerge(LoopbackTunnel.layer),
+  Layer.provideMerge(DesktopBrowserHost.layer),
+  // IPC needs both services on the same BrowserSession.
+  Layer.provideMerge(BrowserImport.layer.pipe(Layer.provide(LinuxBrowserSecret.layer))),
+  Layer.provideMerge(BrowserSession.layer),
+  Layer.provideMerge(PreviewPasskeys.layer),
+  Layer.provideMerge(layerDesktopFoundation),
+);
+
+const layerDesktopWindow = DesktopWindow.layer.pipe(
+  Layer.provideMerge(layerDesktopServerExposure),
+  Layer.provideMerge(layerDesktopPreview),
+);
+
+const layerDesktopSnapShot = DesktopSnapShot.layer.pipe(
+  Layer.provideMerge(layerDesktopWindow),
+  Layer.provideMerge(layerDesktopFoundation),
+);
+const layerDesktopAppActivation = DesktopAppActivation.layer.pipe(
+  Layer.provide(layerDesktopWindow),
+);
+
+const layerDesktopShellEnvironment = DesktopShellEnvironment.layer.pipe(
+  Layer.provide(
+    Layer.succeed(
+      WindowsPathRegistry,
+      makeWindowsPathReader(() => import("koffi")),
+    ),
+  ),
+);
+
+const layerDesktopWslEnvironment = DesktopWslEnvironment.layer.pipe(
+  Layer.provide(
+    Layer.succeed(
+      DesktopWslEnvironment.WslServiceRegistry,
+      DesktopWslEnvironment.makeWslServiceRegistryReader(() => import("koffi")),
+    ),
+  ),
+);
+
+const layerDesktopBackend = DesktopBackendPool.layer.pipe(
+  Layer.provideMerge(DesktopAppIdentity.layer),
+  Layer.provideMerge(DesktopBackendConfiguration.layer),
+  Layer.provideMerge(layerDesktopWslEnvironment),
+  Layer.provideMerge(DesktopWslServerTree.layer),
+  Layer.provideMerge(DesktopTelemetryPublisher.layer),
+  Layer.provideMerge(layerDesktopShellEnvironment),
+  Layer.provideMerge(layerDesktopWindow),
+);
+
+const layerDesktopWslBackend = DesktopWslBackend.layer.pipe(
+  Layer.provideMerge(layerDesktopBackend),
+);
+
+const layerDesktopLocalEnvironmentAuth = DesktopLocalEnvironmentAuth.layer.pipe(
+  Layer.provideMerge(layerDesktopBackend),
+);
+
+const layerDesktopApplication = Layer.mergeAll(
+  DesktopLifecycle.layer,
+  layerDesktopAppActivation,
+  DesktopWebLinks.layer,
+  DesktopApplicationMenu.layer,
+  DesktopLinuxUrlHandler.layer,
+  DesktopCliCommand.layer.pipe(
+    Layer.provide(
+      Layer.succeed(
+        DesktopCliCommand.WindowsUserPathStore,
+        DesktopCliCommand.makeWindowsUserPathStore(() => import("koffi")),
+      ),
+    ),
+  ),
+).pipe(
+  Layer.provideMerge(DesktopCustomFrontend.layer),
+  Layer.provideMerge(layerDesktopSnapShot),
+  Layer.provideMerge(
+    DesktopUpdates.layer.pipe(
+      Layer.provide(DesktopUpdatePolicy.layer),
+      // The same layer as the foundation's, so the policy is still read once.
+      Layer.provide(DesktopManagedPolicy.layer),
+    ),
+  ),
+  // Updates closes the same tunnels the SSH IPC opens before quitAndInstall.
+  Layer.provideMerge(layerDesktopSsh),
+  Layer.provideMerge(layerDesktopWslBackend),
+  Layer.provideMerge(layerDesktopLocalEnvironmentAuth),
+);
+
+// Clerk resolves userData before Electron is ready, so it gets the synchronous FileSystem.
+const layerDesktopClerk = DesktopClerk.layer.pipe(
+  Layer.provide(DesktopPreReadyFileSystem.layer),
+  Layer.provideMerge(ElectronShell.layer),
+  Layer.provideMerge(layerDesktopEnvironment),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(ElectronApp.layer),
+);
+
+const layerDesktopApplicationRuntime = layerDesktopApplication.pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(NodeHttpClient.layerUndici),
+  Layer.provideMerge(NetService.layer),
+  Layer.provideMerge(layerElectron),
+);
+
+// Pre-ready setup and Clerk must not yield before Clerk registers its scheme.
+const layerDesktopRuntime = layerDesktopClerk.pipe(
+  Layer.flatMap((clerkContext) =>
+    layerDesktopApplicationRuntime.pipe(Layer.provideMerge(Layer.succeedContext(clerkContext))),
+  ),
+  Layer.provideMerge(DesktopPreReadyPlatform.layer),
+);
+
+DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
