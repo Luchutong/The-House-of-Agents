@@ -222,16 +222,6 @@ export function ThreadReadLabel({
     <span className="min-w-0 overflow-clip text-ellipsis whitespace-nowrap" dir={dir}>
       {label.title}
     </span>
-  ) : label.useLinkedRoute || links.has(label.environmentId) ? (
-    <Link
-      {...linkProps}
-      to="/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId"
-      params={{
-        viaEnvironmentId: label.sourceEnvironmentId,
-        linkedEnvironmentId: label.environmentId,
-        linkedThreadId: label.threadId,
-      }}
-    />
   ) : (
     <Link
       {...linkProps}

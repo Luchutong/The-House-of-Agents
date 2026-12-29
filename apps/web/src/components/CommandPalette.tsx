@@ -1340,7 +1340,7 @@ function OpenCommandPaletteDialog(props: {
 
   const openSourceControlSettings = () => {
     setOpen(false);
-    void navigate({ to: "/settings/source-control" });
+    void navigate({ to: "/settings/general" });
   };
 
   const buildAddProjectSourceGroups = (
@@ -1530,7 +1530,7 @@ function OpenCommandPaletteDialog(props: {
 
   const openConnectionSettings = () => {
     setOpen(false);
-    void navigate({ to: "/settings/connections" });
+    void navigate({ to: "/settings/general" });
   };
   const addProjectEntry = resolveAddProjectEntry(
     addProjectEnvironmentOptions,
@@ -2035,78 +2035,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (environments.some((environment) => environment.serverConfig !== null)) {
-    actionItems.push({
-      kind: "action",
-      value: "action:pull-requests",
-      searchTerms: [
-        ...new Set(
-          sourceControlClients.definitions.flatMap((definition) => {
-            const shortLabel = definition.changeRequest.shortLabel.toLowerCase();
-            return [
-              definition.changeRequest.plural,
-              `${shortLabel}s`,
-              shortLabel,
-              ...definition.label.toLowerCase().split(/[^a-z0-9]+/u),
-            ].filter(Boolean);
-          }),
-        ),
-        "review",
-        "merge",
-        "branch",
-      ],
-      title: gt`Open pull requests`,
-      icon: <PullRequestGlyph.pullRequest className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        await navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
-      },
-    });
-  }
-
-  if (
-    environments.some(
-      (environment) => environment.serverConfig?.environment.capabilities.issues === true,
-    )
-  ) {
-    actionItems.push({
-      kind: "action",
-      value: "action:issues",
-      searchTerms: ["issues", "issue", "bugs", "tracker", "github", "triage"],
-      title: gt`Open issues`,
-      icon: <IssueGlyph.issue className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        await navigate({ to: "/issues", search: readIssueListPreferences() });
-      },
-    });
-  }
-
-  actionItems.push({
-    kind: "action",
-    value: "action:use-in-another-app",
-    searchTerms: [
-      "mcp",
-      "connector",
-      "another app",
-      "poke",
-      "claude",
-      "chatgpt",
-      "grok",
-      "muse",
-      "instinct",
-      "openclaw",
-      "hermes",
-    ],
-    title: gt`Use T3 Code in another app (MCP)`,
-    icon: <PlugIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      openUseInAnotherApp(
-        currentProjectEnvironmentId ??
-          (paletteRouteTarget?.kind === "server"
-            ? paletteRouteTarget.threadRef.environmentId
-            : null),
-      );
-    },
-  });
+  // Offline build: pull requests, issues, and remote app handoff actions are disabled.
 
   if (workflowsReachable) {
     actionItems.push({

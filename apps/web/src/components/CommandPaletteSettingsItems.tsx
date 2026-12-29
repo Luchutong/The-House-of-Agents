@@ -58,6 +58,15 @@ export function useCommandPaletteSettingsItems(
       : {}),
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
+      if (
+        item.to === "/settings/voice" ||
+        item.to === "/settings/devices" ||
+        item.to === "/settings/source-control" ||
+        item.to === "/settings/connections" ||
+        item.to === "/settings/access"
+      ) {
+        return;
+      }
       await navigate({
         to: item.to,
         hash: item.targetId ?? item.id,

@@ -277,9 +277,6 @@ patchedDependencies:
   # The spawner takes an injected spawn function (and uses it for taskkill) so Windows launches
   # can run on worker threads: apps/server/src/process/SpawnWorker.ts.
   "@effect/platform-node-shared@4.2.0": patches/@effect__platform-node-shared@4.2.0.patch
-  # Electron net requests never emit "socket", so upstream's idle timeout never fires and a
-  # stalled update download hangs forever.
-  electron-updater@6.8.9: patches/electron-updater@6.8.9.patch
   # Preserve resume for runs saved before 1.5.4. Report startup phases and keep background
   # shells alive for the host. Refresh model lists on a miss and clone marketplace caches sparsely.
   "@cursor/sdk@1.5.5": patches/@cursor__sdk@1.5.5.patch

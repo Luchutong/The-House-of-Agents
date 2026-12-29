@@ -1,5 +1,7 @@
-import { builtInSourceControlDefinitions } from "@t3tools/source-control-definitions/registry";
-export const sourceControlDefinitions = builtInSourceControlDefinitions;
+export const sourceControlDefinitions = {
+  definitions: [],
+  issueBindings: (_identity: unknown) => [],
+} as const;
 
 /** A host CLI command that merges or closes a change request, such as `gh pr merge`. */
 export const isChangeRequestCloseCommand = (command: string) =>

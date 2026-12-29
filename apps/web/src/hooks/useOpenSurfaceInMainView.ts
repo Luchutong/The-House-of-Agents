@@ -16,10 +16,6 @@ export function useOpenSurfaceInMainView(panelRef: ScopedThreadRef | null) {
     if (panelRef === null) return;
     useRightPanelStore.getState().closeSurface(panelRef, surface.id);
     if (surface.kind === "linked-thread") {
-      void navigate({
-        to: "/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId",
-        params: linkedThreadRouteParams(surface),
-      });
       return;
     }
     void navigate({

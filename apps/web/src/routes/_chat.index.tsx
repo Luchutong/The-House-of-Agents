@@ -9,7 +9,6 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isElectron } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { Button } from "../components/ui/button";
-import { HostedEmptyState } from "../components/HostedEmptyState";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
@@ -32,14 +31,6 @@ import { expectsPrimaryEnvironment, useEnvironmentShellHasSnapshot } from "../st
 const PRIMARY_STARTUP_TIMEOUT_MS = 5_000;
 
 function ChatIndexRouteView() {
-  const { authGateState } = Route.useRouteContext();
-  const { environments, isReady } = useEnvironments();
-
-  if (authGateState.status === "hosted-static") {
-    if (!isReady) return null;
-    if (environments.length === 0) return <HostedEmptyState />;
-  }
-
   return <IndexDraftLanding />;
 }
 

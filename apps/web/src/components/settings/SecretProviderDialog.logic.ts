@@ -4,16 +4,17 @@ import {
   SecretProviderLabel,
   type SecretProviderConfig,
 } from "@t3tools/contracts";
-import {
-  OnePasswordSecretProviderConfig,
-  type OnePasswordAccount,
-} from "@t3tools/secret-provider-onepassword/shared/definition";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
+
+type OnePasswordAccount = string;
+const OnePasswordSecretProviderConfig = Schema.Struct({
+  account: Schema.String,
+});
 
 const decodeSecretProviderId = Schema.decodeOption(SecretProviderId);
 const decodeOnePasswordConfig = Schema.decodeUnknownOption(OnePasswordSecretProviderConfig);

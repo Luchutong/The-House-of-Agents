@@ -33,7 +33,6 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { extractPng } from "@t3tools/shared/png";
-import { SshCommandError } from "@t3tools/ssh/errors";
 import * as FileSystem from "effect/FileSystem";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Path from "effect/Path";
@@ -87,7 +86,7 @@ import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
-const isSshCommandError = Schema.is(SshCommandError);
+const isSshCommandError = (_error: unknown): _error is Error & { readonly stderr?: string } => false;
 
 // Only these lines, printed by the bootstrap script itself, are safe to expose from stderr.
 const sshProbePrerequisites = new Map([

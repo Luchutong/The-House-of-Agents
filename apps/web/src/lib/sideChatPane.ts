@@ -119,8 +119,4 @@ export function openLinkedThreadRead(input: {
     useRightPanelStore.getState().openLinkedThread(panelRef, target);
     return;
   }
-  void input.navigate({
-    to: "/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId",
-    params: linkedThreadRouteParams(target),
-  });
 }

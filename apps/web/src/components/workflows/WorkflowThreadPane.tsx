@@ -21,13 +21,8 @@ function useOpenThreadPage(): (
   viaEnvironmentId?: EnvironmentId,
 ) => void {
   const navigate = useNavigate();
-  return (threadRef, viaEnvironmentId) =>
-    void (viaEnvironmentId === undefined
-      ? navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) })
-      : navigate({
-          to: "/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId",
-          params: linkedThreadRouteParams({ viaEnvironmentId, ...threadRef }),
-        }));
+  return (threadRef) =>
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) });
 }
 
 /**

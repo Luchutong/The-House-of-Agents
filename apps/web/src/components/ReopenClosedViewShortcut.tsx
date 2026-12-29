@@ -287,19 +287,7 @@ export function ReopenClosedViewShortcut() {
         search: { env: workflowRun.environmentId, run: workflowRun.runId },
       });
     } else if (globalPullRequests || globalIssues) {
-      const selected = selectSelectedRightPanelSurface(
-        useRightPanelStore.getState().byThreadKey,
-        ref,
-      );
-      destination = globalPullRequests
-        ? linkOptions({
-            to: "/pull-requests",
-            search: pullRequestsSearchForRestore(readPullRequestListPreferences(), selected),
-          })
-        : linkOptions({
-            to: "/issues",
-            search: issuesSearchForRestore(readIssueListPreferences(), selected),
-          });
+      destination = linkOptions({ to: "/" });
     } else {
       const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
       destination =

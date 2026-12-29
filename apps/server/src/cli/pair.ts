@@ -11,14 +11,9 @@ import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassifica
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
-import {
-  buildTailscaleHttpsBaseUrl,
-  DEFAULT_TAILSCALE_SERVE_PORT,
-  ensureTailscaleServe,
-  readTailscaleServeRootHolder,
-  readTailscaleStatus,
-} from "@t3tools/tailscale";
 import * as Config from "effect/Config";
+
+const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -395,86 +390,10 @@ const awaitEnvironmentDescriptor = Effect.fn(function* (baseUrl: string) {
 });
 
 const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase")(
-  function* (input: { readonly target: DiscoveredPairTarget; readonly servePort: number }) {
-    const notes: Array<string> = [];
-    const status = yield* readTailscaleStatus.pipe(
-      Effect.mapError((cause) => new TailscaleUnavailableError({ cause })),
-    );
-    if (status.magicDnsName === null) {
-      return yield* new MagicDnsNameMissingError();
-    }
-    // Without the capability `tailscale serve` blocks on an enablement URL
-    // until it times out, which names neither the setting nor where to change it.
-    if (status.httpsServeEnabled === false) {
-      return yield* new TailscaleServeNotEnabledError();
-    }
-    const baseUrl = buildTailscaleHttpsBaseUrl({
-      magicDnsName: status.magicDnsName,
-      servePort: input.servePort,
+  function* (_input: { readonly target: DiscoveredPairTarget; readonly servePort: number }) {
+    return yield* new TailscaleUnavailableError({
+      cause: new Error("Tailscale pairing is disabled in offline mode."),
     });
-
-    // Only unreachable ports or this environment's mappings are safe to reconfigure.
-    const existing = yield* probeEnvironmentDescriptor(baseUrl);
-    if (existing._tag === "descriptor") {
-      if (existing.descriptor.environmentId !== input.target.descriptor.environmentId) {
-        return yield* new ServesOtherEnvironmentError({ servePort: input.servePort });
-      }
-      // A dev backend also answers /.well-known, but /pair needs the web origin.
-      if (input.target.state.devUrl === undefined) {
-        return { baseUrl, notes };
-      }
-    }
-    if (existing._tag === "not-a-t3-server") {
-      return yield* new ServePortOccupiedError({ servePort: input.servePort });
-    }
-
-    const localTarget = resolveTailscaleLocalTarget(input.target.state);
-    if (isDevServerNotProxiableError(localTarget)) {
-      return yield* localTarget;
-    }
-    // The probe above fails whenever this host cannot reach its own MagicDNS name, so the Serve
-    // config, not the probe, decides whether the port is free.
-    const platform = yield* HostProcess.Platform;
-    const holder = yield* readTailscaleServeRootHolder(input.servePort, {
-      host: (localTarget.localHost ?? "127.0.0.1").replace(/^\[|\]$/gu, ""),
-      port: localTarget.localPort,
-    }).pipe(Effect.mapError((cause) => new TailscaleUnavailableError({ cause })));
-    if (holder === "other") {
-      return yield* new ServePortOccupiedError({ servePort: input.servePort });
-    }
-    yield* ensureTailscaleServe({
-      localPort: localTarget.localPort,
-      servePort: input.servePort,
-      ...(localTarget.localHost !== undefined ? { localHost: localTarget.localHost } : {}),
-    }).pipe(
-      Effect.mapError((cause) => {
-        const diagnostic =
-          cause._tag === "TailscaleCommandExitError" ? cause.stderrDiagnostic : undefined;
-        if (diagnostic === "unsupported-target" && localTarget.localHost !== undefined) {
-          return new TailscaleServeTargetRefusedError({ localHost: localTarget.localHost });
-        }
-        // Only Linux tailscaled has an operator; elsewhere a denial needs another fix.
-        if (diagnostic === "permission-denied" && platform === "linux") {
-          return new TailscaleOperatorRequiredError({ cause });
-        }
-        return new TailscaleServeFailedError({ servePort: input.servePort, cause });
-      }),
-    );
-    notes.push(
-      `Tailscale Serve now maps ${baseUrl} to this server and persists across restarts. Remove it with \`tailscale serve --https=${String(input.servePort)} --set-path=/ off\`.`,
-    );
-
-    const probed = yield* awaitEnvironmentDescriptor(baseUrl);
-    if (probed._tag === "descriptor") {
-      if (probed.descriptor.environmentId !== input.target.descriptor.environmentId) {
-        return yield* new ServesOtherEnvironmentError({ servePort: input.servePort });
-      }
-    } else {
-      notes.push(
-        "The HTTPS endpoint has not answered yet. First use can take a moment while Tailscale provisions certificates.",
-      );
-    }
-    return { baseUrl, notes };
   },
 );
 

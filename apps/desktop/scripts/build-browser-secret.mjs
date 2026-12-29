@@ -40,11 +40,11 @@ if (hostPlatform === "linux") {
       })
         .trim()
         .split(/\s+/);
-    } catch (cause) {
-      throw new Error(
-        "Building the Linux browser import helper requires pkg-config and libsecret development headers (Ubuntu/Debian: libsecret-1-dev).",
-        { cause },
+    } catch {
+      console.warn(
+        "Skipping the Linux browser import helper because pkg-config/libsecret-1 is unavailable.",
       );
+      process.exit(0);
     }
     NodeFS.mkdirSync(NodePath.dirname(output), { recursive: true });
     const temporary = `${output}.${process.pid}.tmp`;

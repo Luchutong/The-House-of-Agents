@@ -2,9 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { useContext } from "react";
 
-import { peerLinkEnvironment, usePeerLinkHosts } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
-import { sourceControlEnvironment } from "../../state/sourceControl";
 import type { SettingsPath } from "./settingsSearch";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 
@@ -17,25 +15,22 @@ export function useSettingsSectionPrefetch() {
   const router = useRouter();
   const registry = useContext(RegistryContext);
   const scope = useOptionalSettingsScope();
-  const environment = scope?.environment ?? null;
-  const peerLinkHosts = usePeerLinkHosts();
   return (to: SettingsPath) => {
-    void router.preloadRoute({ to });
-    if (to === "/settings/source-control" && environment?.connection.phase === "connected") {
-      const input = { environmentId: environment.environmentId, input: {} };
-      registry.mount(sourceControlEnvironment.discovery(input))();
+    if (
+      to === "/settings/voice" ||
+      to === "/settings/devices" ||
+      to === "/settings/source-control" ||
+      to === "/settings/connections" ||
+      to === "/settings/access"
+    ) {
+      return;
     }
+    void router.preloadRoute({ to });
     if (to === "/settings/scheduled-tasks") {
       for (const entry of scope?.environments ?? []) {
         if (entry.connection.phase !== "connected" || entry.serverConfig === null) continue;
         const input = { environmentId: entry.environmentId, input: {} };
         registry.mount(serverEnvironment.scheduledTasksLive(input))();
-      }
-    }
-    if (to === "/settings/connections") {
-      for (const host of peerLinkHosts) {
-        const input = { environmentId: host.environmentId, input: {} };
-        registry.mount(peerLinkEnvironment.list(input))();
       }
     }
   };

@@ -276,8 +276,7 @@ function PendingHandoffRequest(props: {
               (needsProject && !project.projectId && !project.clone)
             }
             onClick={() => {
-              if (project.clone) project.clone(moveToTarget);
-              else moveToTarget(project.projectId ?? suggestedProject);
+              moveToTarget(project.projectId ?? suggestedProject);
             }}
           >
             {project.clone ? (

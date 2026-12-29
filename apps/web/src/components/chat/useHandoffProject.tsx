@@ -48,19 +48,7 @@ export function useHandoffProject(
       (candidate) => picked?.environmentId === targetId && picked?.projectId === candidate.id,
     ) ?? (matches.length === 1 ? matches[0] : undefined);
 
-  const clone =
-    needsProject &&
-    project === undefined &&
-    source !== null &&
-    cloneTargets.some((target) => target.environmentId === targetId) &&
-    targetId !== undefined
-      ? (onReady: (projectId: ProjectId) => void) =>
-          openAddProjectToMachine({
-            projectRef: { projectId: source.id, environmentId: source.environmentId },
-            targetEnvironmentId: targetId,
-            onReady: (target) => onReady(target.projectId),
-          })
-      : undefined;
+  const clone: ((onReady: (projectId: ProjectId) => void) => void) | undefined = undefined;
 
   return {
     projectId: project?.id,

@@ -629,7 +629,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         return;
       }
       if (destination.offerFirstRunSetup && latestRef.current.input.offerSetup !== false)
-        await navigate({ to: "/settings/voice", hash: "voice-transcription-destination" });
+        await navigate({ to: "/settings/general" });
       return;
     }
     if (!destinationSession) return;
@@ -640,8 +640,8 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         title: m(msg("This model accepts audio. You can turn on raw audio in Voice settings.")),
         timeout: 8000,
         actionProps: {
-          children: m(msg("Voice settings")),
-          onClick: () => void navigate({ to: "/settings/voice", hash: "voice-raw-audio" }),
+          children: m(msg("Settings")),
+          onClick: () => void navigate({ to: "/settings/general" }),
         },
       });
     }

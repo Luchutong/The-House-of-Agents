@@ -208,7 +208,7 @@ export function useConnectLinkedEnvironment(
   );
   const addWithCode = (prefill: AddEnvironmentPrefill) => {
     setPrefill(prefill);
-    void navigate({ to: "/settings/connections" });
+    void navigate({ to: "/settings/general" });
   };
   /** `unasked` leaves a pairing code to the notice's button instead of opening Settings. */
   const connect = async (options?: { readonly unasked?: boolean }) => {

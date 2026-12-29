@@ -38,5 +38,14 @@ export function redirectSettingsEntry({ location }: { location: ParsedLocation }
     throw redirect({ to: "/settings/general", hash: true, replace: true });
   }
   const moved = movedSettingsPath(pathname, location.hash);
-  if (moved) throw redirect({ to: moved, search: true, hash: true, replace: true });
+  if (
+    moved &&
+    moved !== "/settings/voice" &&
+    moved !== "/settings/devices" &&
+    moved !== "/settings/source-control" &&
+    moved !== "/settings/connections" &&
+    moved !== "/settings/access"
+  ) {
+    throw redirect({ to: moved, search: true, hash: true, replace: true });
+  }
 }

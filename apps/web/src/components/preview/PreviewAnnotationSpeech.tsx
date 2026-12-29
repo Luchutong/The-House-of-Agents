@@ -161,7 +161,7 @@ export function PreviewAnnotationSpeech({
               break;
             case "settings":
               value.cancel();
-              void navigate({ to: "/settings/voice" });
+              void navigate({ to: "/settings/general" });
               break;
             case "skip":
               value.skipPostProcessing();

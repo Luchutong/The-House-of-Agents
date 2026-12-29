@@ -7,8 +7,11 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
-import { readTailscaleExitNode, type TailscaleExitNode } from "@t3tools/tailscale";
 import * as Clock from "effect/Clock";
+
+export interface TailscaleExitNode {
+  readonly name: string | null;
+}
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -340,25 +343,11 @@ const make = Effect.gen(function* () {
   const hostEnv = yield* HostProcess.Environment;
   const resolveExecutable = yield* SpawnExecutableResolution;
   const scope = yield* Scope.Scope;
-  // Looks up the command readTailscaleExitNode runs, so a machine without Tailscale does not
-  // log a failed spawn on every unreachable check.
-  const hasTailscaleCli = Effect.promise(async () => {
-    const command = hostPlatform === "win32" ? "tailscale.exe" : "tailscale";
-    try {
-      return (await resolveExecutable(command, hostPlatform, hostEnv)) !== undefined;
-    } catch {
-      return false;
-    }
-  });
-  const readExitNode = Effect.flatMap(hasTailscaleCli, (available) =>
-    available
-      ? readTailscaleExitNode.pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.provideService(HostProcess.Platform, hostPlatform),
-          Effect.orElseSucceed(() => null),
-        )
-      : Effect.succeed(null),
-  );
+  const readExitNode: Effect.Effect<TailscaleExitNode | null> = Effect.succeed(null);
+  void spawner;
+  void hostPlatform;
+  void hostEnv;
+  void resolveExecutable;
 
   // DNS JSON status 0 is NOERROR (the name exists, even with no A record) and 3 is NXDOMAIN.
   const existsInPublicDns = Effect.fn("ConnectReachability.existsInPublicDns")(
