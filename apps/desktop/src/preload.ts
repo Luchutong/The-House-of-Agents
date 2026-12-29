@@ -243,6 +243,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled),
   setWslDistro: (distro) => ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro),
   setWslOnly: (enabled) => ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled),
+  getLaunchEnvironmentState: () =>
+    ipcRenderer.invoke(IpcChannels.GET_LAUNCH_ENVIRONMENT_STATE_CHANNEL),
+  selectLaunchEnvironment: (selection) =>
+    ipcRenderer.invoke(IpcChannels.SELECT_LAUNCH_ENVIRONMENT_CHANNEL, selection),
+  setPromptEnvironmentOnStartup: (enabled) =>
+    ipcRenderer.invoke(IpcChannels.SET_PROMPT_ENVIRONMENT_ON_STARTUP_CHANNEL, enabled),
   pickFolder: (options) => ipcRenderer.invoke(IpcChannels.PICK_FOLDER_CHANNEL, options),
   toLocalBackendPath: (backendId, path) =>
     ipcRenderer.invoke(IpcChannels.TO_LOCAL_BACKEND_PATH_CHANNEL, { backendId, path }),

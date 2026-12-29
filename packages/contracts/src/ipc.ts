@@ -597,6 +597,35 @@ export const DesktopWslStateSchema = Schema.Struct({
   preflightError: Schema.NullOr(Schema.String),
 });
 
+export const DesktopLaunchEnvironmentModeSchema = Schema.Literals([
+  "windows",
+  "wsl-only",
+  "windows-and-wsl",
+]);
+export type DesktopLaunchEnvironmentMode = typeof DesktopLaunchEnvironmentModeSchema.Type;
+
+export const DesktopLaunchEnvironmentSelectionSchema = Schema.Struct({
+  mode: DesktopLaunchEnvironmentModeSchema,
+  distro: Schema.NullOr(Schema.String),
+  promptOnStartup: Schema.optional(Schema.Boolean),
+});
+export type DesktopLaunchEnvironmentSelection = typeof DesktopLaunchEnvironmentSelectionSchema.Type;
+
+export const DesktopLaunchEnvironmentStateSchema = Schema.Struct({
+  platform: Schema.String,
+  supported: Schema.Boolean,
+  promptOnStartup: Schema.Boolean,
+  awaitingStartupSelection: Schema.Boolean,
+  activeMode: DesktopLaunchEnvironmentModeSchema,
+  configuredMode: DesktopLaunchEnvironmentModeSchema,
+  activeDistro: Schema.NullOr(Schema.String),
+  configuredDistro: Schema.NullOr(Schema.String),
+  wslAvailable: Schema.Boolean,
+  distros: Schema.Array(DesktopWslDistroSchema),
+  preflightError: Schema.NullOr(Schema.String),
+});
+export type DesktopLaunchEnvironmentState = typeof DesktopLaunchEnvironmentStateSchema.Type;
+
 export type DesktopPreviewNavStatus =
   | { kind: "Idle" }
   | { kind: "Loading"; url: string; title: string }
@@ -1228,6 +1257,11 @@ export interface DesktopBridge {
   setWslBackendEnabled: (enabled: boolean) => Promise<DesktopWslState>;
   setWslDistro: (distro: string | null) => Promise<DesktopWslState>;
   setWslOnly: (enabled: boolean) => Promise<DesktopWslState>;
+  getLaunchEnvironmentState: () => Promise<DesktopLaunchEnvironmentState>;
+  selectLaunchEnvironment: (
+    selection: DesktopLaunchEnvironmentSelection,
+  ) => Promise<DesktopLaunchEnvironmentState>;
+  setPromptEnvironmentOnStartup: (enabled: boolean) => Promise<DesktopLaunchEnvironmentState>;
   pickFolder: (options?: PickFolderOptions) => Promise<string | null>;
   /** Maps a Windows path to the one a local backend (`primary` or `wsl:…`) sees; null when it cannot. */
   toLocalBackendPath: (backendId: string, windowsPath: string) => Promise<string | null>;

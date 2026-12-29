@@ -226,6 +226,25 @@ const startLocalBackend = Effect.gen(function* () {
     return false;
   }
 
+  const processArgs = yield* HostProcess.Arguments;
+  const skipEnvironmentPicker = processArgs.includes(DesktopLifecycle.SKIP_ENV_PICKER_ARG);
+  if (
+    environment.platform === "win32" &&
+    settings.promptEnvironmentOnStartup &&
+    !skipEnvironmentPicker
+  ) {
+    yield* Ref.set(state.awaitingStartupEnvironmentSelection, true);
+    yield* desktopWindow.showStartupEnvironmentPicker;
+    const confirmed = yield* Deferred.await(state.startupEnvironmentSelected);
+    yield* Ref.set(state.awaitingStartupEnvironmentSelection, false);
+    if (!confirmed || (yield* Ref.get(state.quitting))) {
+      yield* logBootstrapInfo("startup cancelled from environment picker");
+      yield* (yield* ElectronApp.ElectronApp).quit;
+      return false;
+    }
+  }
+
+  const activeSettings = yield* desktopSettings.get;
   const primaryBackend = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
   const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
 
@@ -236,7 +255,7 @@ const startLocalBackend = Effect.gen(function* () {
   yield* DesktopBackendPool.recoverLocalBackend;
   // A backend started while another server holds this home's lock can only exit with code 78.
   if (
-    !(settings.wslOnly && settings.wslBackendEnabled) &&
+    !(activeSettings.wslOnly && activeSettings.wslBackendEnabled) &&
     !(yield* DesktopHomeOwner.awaitHomeAvailable())
   ) {
     const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
@@ -263,9 +282,9 @@ const startLocalBackend = Effect.gen(function* () {
     },
   );
 
-  if (settings.serverExposureMode !== environment.defaultDesktopSettings.serverExposureMode) {
+  if (activeSettings.serverExposureMode !== environment.defaultDesktopSettings.serverExposureMode) {
     yield* logBootstrapInfo("bootstrap restoring persisted server exposure mode", {
-      mode: settings.serverExposureMode,
+      mode: activeSettings.serverExposureMode,
     });
   }
   const serverExposureState = yield* serverExposure.configureFromSettings({ port: backendPort });
@@ -278,7 +297,7 @@ const startLocalBackend = Effect.gen(function* () {
       endpointUrl: serverExposureState.endpointUrl,
     });
   } else if (
-    settings.serverExposureMode === "network-accessible" &&
+    activeSettings.serverExposureMode === "network-accessible" &&
     serverExposureState.mode === "local-only"
   ) {
     yield* logBootstrapWarning(
@@ -289,7 +308,7 @@ const startLocalBackend = Effect.gen(function* () {
   if (yield* Ref.get(state.quitting)) {
     return false;
   }
-  if (settings.wslOnly === true && settings.wslBackendEnabled === true) {
+  if (activeSettings.wslOnly === true && activeSettings.wslBackendEnabled === true) {
     yield* desktopWindow.showConnectingSplash;
   }
   yield* primaryBackend.start;

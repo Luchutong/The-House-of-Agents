@@ -89,6 +89,10 @@ export const GET_WSL_STATE_CHANNEL = "desktop:get-wsl-state";
 export const SET_WSL_BACKEND_ENABLED_CHANNEL = "desktop:set-wsl-backend-enabled";
 export const SET_WSL_DISTRO_CHANNEL = "desktop:set-wsl-distro";
 export const SET_WSL_ONLY_CHANNEL = "desktop:set-wsl-only";
+export const GET_LAUNCH_ENVIRONMENT_STATE_CHANNEL = "desktop:get-launch-environment-state";
+export const SELECT_LAUNCH_ENVIRONMENT_CHANNEL = "desktop:select-launch-environment";
+export const SET_PROMPT_ENVIRONMENT_ON_STARTUP_CHANNEL =
+  "desktop:set-prompt-environment-on-startup";
 export const SSH_PASSWORD_PROMPT_CANCELLED_RESULT = "ssh-password-prompt-cancelled";
 export const PREVIEW_SET_FORWARDED_SHORTCUTS_CHANNEL = "desktop:preview-set-forwarded-shortcuts";
 export const PREVIEW_CREATE_TAB_CHANNEL = "desktop:preview-create-tab";

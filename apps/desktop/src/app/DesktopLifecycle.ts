@@ -47,6 +47,8 @@ type DesktopLifecycleRegistrationServices =
   | DesktopLifecycleRuntimeServices
   | ElectronWindow.ElectronWindow;
 
+export const SKIP_ENV_PICKER_ARG = "--skip-env-picker";
+
 /**
  * @effect-expect-leaking DesktopEnvironment | DesktopShutdown | DesktopState | DesktopWindow | ElectronApp | ElectronTheme | ElectronWindow
  */
@@ -55,10 +57,11 @@ export class DesktopLifecycle extends Context.Service<
   {
     readonly relaunch: (
       reason: string,
-      channelSwitch?: {
-        readonly execPath: string;
+      options?: {
+        readonly execPath?: string;
         /** Shown before exiting when the switch cannot finish; the user reopens the target. */
-        readonly reportFailure: Effect.Effect<void>;
+        readonly reportFailure?: Effect.Effect<void>;
+        readonly extraArgs?: readonly string[];
       },
     ) => Effect.Effect<void, never, DesktopLifecycleRuntimeServices>;
     readonly register: (
@@ -230,7 +233,15 @@ function quitFromSignal(
 }
 
 const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
-  relaunch: Effect.fn("desktop.lifecycle.relaunch")(function* (reason, channelSwitch) {
+  relaunch: Effect.fn("desktop.lifecycle.relaunch")(function* (reason, options) {
+    const channelSwitch =
+      options?.execPath !== undefined
+        ? {
+            execPath: options.execPath,
+            reportFailure: options.reportFailure ?? Effect.void,
+          }
+        : undefined;
+    const extraArgs = options?.extraArgs ?? [];
     const electronApp = yield* ElectronApp.ElectronApp;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const state = yield* DesktopState.DesktopState;
@@ -248,11 +259,14 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
       // Startup already acted on the app link that launched it; passing it on replays it.
       const appLinkPrefix = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}:`;
       const args = yield* HostProcess.Arguments;
+      const baseArgs = args
+        .slice(1)
+        .filter(
+          (arg) => !arg.toLowerCase().startsWith(appLinkPrefix) && arg !== SKIP_ENV_PICKER_ARG,
+        );
       yield* electronApp.relaunch({
         execPath: channelSwitch?.execPath ?? (yield* HostProcess.ExecutablePath),
-        args: channelSwitch
-          ? []
-          : args.slice(1).filter((arg) => !arg.toLowerCase().startsWith(appLinkPrefix)),
+        args: channelSwitch ? [] : [...baseArgs, ...extraArgs],
       });
       yield* electronApp.exit(0);
     }).pipe(

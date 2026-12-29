@@ -12,9 +12,10 @@ import { PRIVACY_POLICY_URL } from "../../legalLinks";
 import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AgentFeedbackMode,
+  type DesktopLaunchEnvironmentState,
   type DesktopUpdateChannel,
   IDLE_COMPACTION_MODES,
   type IdleCompactionMode,
@@ -43,8 +44,13 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import { resolvePastedPath } from "@t3tools/shared/path";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
-import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
+import { APP_VERSION, HOSTED_APP_CHANNEL } from "../../branding";
 import { AboutVersionTitle } from "./AboutVersionTitle";
+import {
+  formatLaunchEnvironmentLabel,
+  useEnvironmentPickerCopy,
+} from "../environment/RuntimeEnvironmentPicker";
+import { openRuntimeEnvironmentSwitcher } from "../environment/RuntimeEnvironmentSwitcherDialog";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import { MobileAppSettingsRow } from "./MobileAppSettingsRow";
 import {
@@ -58,7 +64,6 @@ import {
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
 import { isElectron } from "../../env";
-import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
   readAppearanceModePreference,
   readThemeHalves,
@@ -211,7 +216,7 @@ function AboutVersionSection() {
     hasDesktopBridge && primaryPolicy?.limits?.updates?.allowNightly === false
       ? primaryPolicy.organization
       : undefined;
-  const selectedHostedAppChannel = hasDesktopBridge ? null : HOSTED_APP_CHANNEL;
+  const _selectedHostedAppChannel = hasDesktopBridge ? null : HOSTED_APP_CHANNEL;
   // A switch that failed part way leaves this app or a server on the other track.
   // With its updater off, a switch cannot move this app, so it is not counted.
   const appOffTrack =
@@ -844,6 +849,77 @@ function AutoSettleDaysInput({
   );
 }
 
+function RuntimeEnvironmentSettingsSection() {
+  const copy = useEnvironmentPickerCopy();
+  const [envState, setEnvState] = useState<DesktopLaunchEnvironmentState | null>(null);
+  const [savingPrompt, setSavingPrompt] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches desktop runtime environment state from Electron IPC
+  useEffect(() => {
+    if (!isElectron || !window.desktopBridge?.getLaunchEnvironmentState) return;
+    let active = true;
+    const load = () => {
+      void window.desktopBridge
+        ?.getLaunchEnvironmentState()
+        .then((next) => {
+          if (active) setEnvState(next);
+        })
+        .catch(() => {});
+    };
+    load();
+    window.addEventListener("hoa:launch-environment-changed", load);
+    return () => {
+      active = false;
+      window.removeEventListener("hoa:launch-environment-changed", load);
+    };
+  }, []);
+
+  if (!envState?.supported) return null;
+
+  const activeLabel = formatLaunchEnvironmentLabel(envState, copy);
+
+  return (
+    <SettingsSection id="runtime-environment" title={copy.sectionTitle}>
+      <SettingsRow
+        id="runtime-environment-active"
+        title={copy.activeEnvRowTitle}
+        description={copy.activeEnvRowDesc(activeLabel)}
+        control={
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={openRuntimeEnvironmentSwitcher}
+          >
+            {copy.switchButton}
+          </Button>
+        }
+      />
+      <SettingsRow
+        id="runtime-environment-prompt"
+        title={copy.promptOnStartupLabel}
+        description={copy.promptOnStartupDesc}
+        control={
+          <Switch
+            checked={envState.promptOnStartup}
+            disabled={savingPrompt}
+            onCheckedChange={(checked) => {
+              const bridge = window.desktopBridge;
+              if (!bridge?.setPromptEnvironmentOnStartup) return;
+              setSavingPrompt(true);
+              void bridge
+                .setPromptEnvironmentOnStartup(checked)
+                .then((next) => setEnvState(next))
+                .finally(() => setSavingPrompt(false));
+            }}
+            aria-label={copy.promptOnStartupLabel}
+          />
+        }
+      />
+    </SettingsSection>
+  );
+}
+
 export function GeneralSettingsPanel() {
   const gt = useGT();
   const m = useMessages();
@@ -859,6 +935,7 @@ export function GeneralSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <RuntimeEnvironmentSettingsSection />
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow

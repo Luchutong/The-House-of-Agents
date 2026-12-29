@@ -24,6 +24,7 @@ export function isSidebarUtilityPage(pathname: string) {
 // a page to return to. Other paths seen before auth or on a prompt-link landing
 // are still recorded; they are real app URLs, so returning to one is harmless.
 const SHELL_LESS_PATHS = new Set([
+  "/launch-picker",
   "/pair",
   "/connect",
   "/connect-agent",

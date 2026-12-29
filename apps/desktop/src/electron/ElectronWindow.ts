@@ -116,10 +116,15 @@ export class ElectronWindow extends Context.Service<
       behavior?: { readonly auxiliary?: boolean },
     ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
     readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+    readonly trustedSecondary: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly setMain: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly clearMain: (window: Option.Option<Electron.BrowserWindow>) => Effect.Effect<void>;
+    readonly setTrustedSecondary: (window: Electron.BrowserWindow) => Effect.Effect<void>;
+    readonly clearTrustedSecondary: (
+      window: Option.Option<Electron.BrowserWindow>,
+    ) => Effect.Effect<void>;
     readonly prepareReveal: (window: Electron.BrowserWindow) => Effect.Effect<boolean>;
     readonly reveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly sendAll: (channel: string, ...args: readonly unknown[]) => Effect.Effect<void>;
@@ -147,6 +152,9 @@ export const make = Effect.gen(function* () {
   const captureRevealWindows = new Set<number>();
   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+  const trustedSecondaryWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(
+    Option.none(),
+  );
   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
   const titleBarOverlayWindows = new WeakSet<Electron.BrowserWindow>();
 
@@ -181,6 +189,14 @@ export const make = Effect.gen(function* () {
       return Option.none<Electron.BrowserWindow>();
     }
     return main;
+  });
+
+  const liveTrustedSecondary = Effect.gen(function* () {
+    const secondary = yield* Ref.get(trustedSecondaryWindowRef);
+    if (Option.isNone(secondary) || (yield* isWindowDestroyed(secondary.value))) {
+      return Option.none<Electron.BrowserWindow>();
+    }
+    return secondary;
   });
 
   const currentMainOrFirst = Effect.gen(function* () {
@@ -254,6 +270,7 @@ export const make = Effect.gen(function* () {
       });
     }),
     main: liveMain,
+    trustedSecondary: liveTrustedSecondary,
     currentMainOrFirst,
     focusedMainOrFirst,
     setMain: Effect.fn("ElectronWindow.setMain")(function (window) {
@@ -261,6 +278,20 @@ export const make = Effect.gen(function* () {
     }),
     clearMain: Effect.fn("ElectronWindow.clearMain")(function (window) {
       return Ref.update(mainWindowRef, (current) => {
+        if (Option.isNone(current)) {
+          return current;
+        }
+        if (Option.isSome(window) && current.value !== window.value) {
+          return current;
+        }
+        return Option.none();
+      });
+    }),
+    setTrustedSecondary: Effect.fn("ElectronWindow.setTrustedSecondary")(function (window) {
+      return Ref.set(trustedSecondaryWindowRef, Option.some(window));
+    }),
+    clearTrustedSecondary: Effect.fn("ElectronWindow.clearTrustedSecondary")(function (window) {
+      return Ref.update(trustedSecondaryWindowRef, (current) => {
         if (Option.isNone(current)) {
           return current;
         }

@@ -1,4 +1,5 @@
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -24,6 +25,9 @@ export class DesktopState extends Context.Service<
     readonly canInstallUpdates: Ref.Ref<boolean>;
     readonly primaryBackendStartup: SubscriptionRef.SubscriptionRef<PrimaryBackendStartup>;
     readonly databaseMigrationProgress: Ref.Ref<DatabaseMigrationProgress | null>;
+    // True while the pre-backend startup environment picker is waiting for user selection.
+    readonly awaitingStartupEnvironmentSelection: Ref.Ref<boolean>;
+    readonly startupEnvironmentSelected: Deferred.Deferred<boolean>;
   }
 >()("@t3tools/desktop/app/DesktopState") {}
 
@@ -34,6 +38,8 @@ const make = Effect.all({
   canInstallUpdates: Ref.make(false),
   primaryBackendStartup: SubscriptionRef.make<PrimaryBackendStartup>({ _tag: "Starting" }),
   databaseMigrationProgress: Ref.make<DatabaseMigrationProgress | null>(null),
+  awaitingStartupEnvironmentSelection: Ref.make(false),
+  startupEnvironmentSelected: Deferred.make<boolean>(),
 });
 
 export const layer = Layer.effect(DesktopState, make);

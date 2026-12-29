@@ -1,7 +1,14 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  LayersIcon,
+  SettingsIcon,
+} from "lucide-react";
+import type { DesktopLaunchEnvironmentState } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
@@ -17,8 +24,13 @@ import {
 import { hasMcpFailuresAtom } from "../../state/presentation";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
-import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
-import { T3Wordmark } from "../T3Wordmark";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import {
+  formatLaunchEnvironmentLabel,
+  useEnvironmentPickerCopy,
+} from "../environment/RuntimeEnvironmentPicker";
+import { openRuntimeEnvironmentSwitcher } from "../environment/RuntimeEnvironmentSwitcherDialog";
+import { T3AppIcon } from "../T3AppIcon";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -35,8 +47,6 @@ import {
   SidebarTrigger,
   useSidebarMobile,
 } from "../ui/sidebar";
-import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
-import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
@@ -177,7 +187,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const router = useRouter();
   return (
     <Link
-      aria-label={gt`T3 Code home`}
+      aria-label={gt`The House of Agents home`}
       className={cn(
         "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
@@ -197,18 +207,63 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
-    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
-      <T3Wordmark aria-label="T3" className="h-[1cap] w-auto shrink-0" />
+    <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium tracking-tight">
+      <T3AppIcon className="size-4 shrink-0 rounded-sm" />
       <span
         className={cn(
           "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
-          onBackdrop ? "text-white/70" : "text-muted-foreground",
+          onBackdrop ? "text-white/90" : "text-foreground",
         )}
       >
         {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
-        {"Code"}
+        {"House of Agents"}
       </span>
     </span>
+  );
+}
+
+function SidebarEnvironmentSwitcherItem() {
+  const copy = useEnvironmentPickerCopy();
+  const [envState, setEnvState] = useState<DesktopLaunchEnvironmentState | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads desktop launch environment state from Electron IPC
+  useEffect(() => {
+    const bridge = window.desktopBridge;
+    if (!bridge?.getLaunchEnvironmentState) return;
+    let active = true;
+    const load = () => {
+      void bridge
+        .getLaunchEnvironmentState()
+        .then((state) => {
+          if (active) setEnvState(state);
+        })
+        .catch(() => {});
+    };
+    load();
+    window.addEventListener("hoa:launch-environment-changed", load);
+    return () => {
+      active = false;
+      window.removeEventListener("hoa:launch-environment-changed", load);
+    };
+  }, []);
+
+  if (!envState?.supported) return null;
+
+  const icon =
+    envState.activeMode === "wsl-only" ? (
+      <EnvironmentMachineIcon kind="linux" />
+    ) : envState.activeMode === "windows-and-wsl" ? (
+      <LayersIcon />
+    ) : (
+      <EnvironmentMachineIcon kind="desktop" />
+    );
+
+  return (
+    <SidebarUtilityItem
+      icon={icon}
+      label={copy.tooltip(formatLaunchEnvironmentLabel(envState, copy))}
+      onClick={openRuntimeEnvironmentSwitcher}
+    />
   );
 }
 
@@ -304,6 +359,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt`Settings`}
             onClick={handleSettingsClick}
           />
+          <SidebarEnvironmentSwitcherItem />
           {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}

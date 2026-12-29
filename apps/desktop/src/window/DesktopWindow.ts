@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -145,6 +146,7 @@ export class DesktopWindow extends Context.Service<
     readonly activate: Effect.Effect<void, DesktopWindowError>;
     readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
     readonly showConnectingSplash: Effect.Effect<void>;
+    readonly showStartupEnvironmentPicker: Effect.Effect<void>;
     readonly handleBackendReady: (httpBaseUrl: URL) => Effect.Effect<void, DesktopWindowError>;
     readonly handleBackendNotReady: Effect.Effect<void>;
     readonly flushMainWindowBounds: Effect.Effect<void>;
@@ -445,8 +447,11 @@ export const make = Effect.gen(function* () {
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
-    if (Option.isSome(splash) && !splash.value.isDestroyed()) {
-      splash.value.close();
+    if (Option.isSome(splash)) {
+      yield* electronWindow.clearTrustedSecondary(splash);
+      if (!splash.value.isDestroyed()) {
+        splash.value.close();
+      }
     }
   });
 
@@ -1363,6 +1368,90 @@ export const make = Effect.gen(function* () {
     Effect.withSpan("desktop.window.showConnectingSplash"),
   );
 
+  const showStartupEnvironmentPicker = Effect.gen(function* () {
+    if (yield* Ref.get(desktopState.quitting)) return;
+    const existingSplash = yield* Ref.get(splashWindowRef);
+    if (Option.isSome(existingSplash)) return;
+    const existingWindow = yield* electronWindow.currentMainOrFirst;
+    if (Option.isSome(existingWindow)) return;
+
+    const iconPaths = yield* assets.iconPaths;
+    const iconOption = getIconOption(iconPaths, environment.platform);
+    const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+    if (yield* Ref.get(desktopState.quitting)) return;
+    const picker = yield* electronWindow.create(
+      {
+        width: 540,
+        height: 580,
+        minWidth: 460,
+        minHeight: 480,
+        resizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        center: true,
+        show: false,
+        autoHideMenuBar: true,
+        backgroundColor: getInitialWindowBackgroundColor(shouldUseDarkColors),
+        ...iconOption,
+        title: environment.displayName,
+        ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
+        webPreferences: {
+          preload: environment.preloadPath,
+          backgroundThrottling: false,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      },
+      { auxiliary: true },
+    );
+    if (yield* Ref.get(desktopState.quitting)) {
+      yield* electronWindow.destroyAll;
+      return;
+    }
+    yield* rendererHistory.register(picker.webContents, { surface: "splash" });
+    yield* electronWindow.setTrustedSecondary(picker);
+    yield* Ref.set(splashWindowRef, Option.some(picker));
+    picker.once("closed", () => {
+      runFork(
+        electronWindow
+          .clearTrustedSecondary(Option.some(picker))
+          .pipe(
+            Effect.andThen(Ref.set(splashWindowRef, Option.none())),
+            Effect.andThen(
+              Ref.get(desktopState.awaitingStartupEnvironmentSelection).pipe(
+                Effect.flatMap((awaiting) =>
+                  awaiting
+                    ? Deferred.succeed(desktopState.startupEnvironmentSelected, false).pipe(
+                        Effect.asVoid,
+                      )
+                    : Effect.void,
+                ),
+              ),
+            ),
+          ),
+      );
+    });
+    picker.once("ready-to-show", () => {
+      if (!picker.isDestroyed()) {
+        picker.show();
+      }
+    });
+    const pickerUrl = `${getDesktopUrl(environment.isDevelopment)}#/launch-picker`;
+    yield* Effect.promise(() => picker.loadURL(pickerUrl));
+    yield* logWindowInfo("startup environment picker shown", { url: pickerUrl });
+  }).pipe(
+    Effect.catch((error) =>
+      logWindowWarning("failed to show startup environment picker", {
+        message: error.message,
+      }).pipe(
+        Effect.andThen(Deferred.succeed(desktopState.startupEnvironmentSelected, true)),
+        Effect.asVoid,
+      ),
+    ),
+    Effect.withSpan("desktop.window.showStartupEnvironmentPicker"),
+  );
+
   const dispatchRendererEvent = Effect.fn("desktop.window.dispatchRendererEvent")(function* (
     channel: string,
     payload: unknown,
@@ -1427,6 +1516,7 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.withSpan("desktop.window.activate")),
     createMainIfBackendReady,
     showConnectingSplash,
+    showStartupEnvironmentPicker,
     handleBackendReady: Effect.fn("desktop.window.handleBackendReady")(function* (httpBaseUrl) {
       backendHasStarted = true;
       yield* Ref.set(backendReadyRef, true);

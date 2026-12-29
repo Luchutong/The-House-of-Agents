@@ -1,6 +1,7 @@
 import {
   DesktopServerExposureModeSchema,
   DesktopUpdateChannelSchema,
+  type DesktopLaunchEnvironmentMode,
   type DesktopServerExposureMode,
   type DesktopUpdateChannel,
 } from "@t3tools/contracts";
@@ -48,6 +49,8 @@ export interface DesktopSettings {
   readonly wslDistro: string | null;
   // Requires restart because the pool chooses its primary spec at layer initialization.
   readonly wslOnly: boolean;
+  // When true on Windows, prompt the user to pick Windows vs WSL before starting the primary backend.
+  readonly promptEnvironmentOnStartup: boolean;
 }
 
 export interface DesktopSettingsChange {
@@ -89,6 +92,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   wslBackendEnabled: false,
   wslDistro: null,
   wslOnly: false,
+  promptEnvironmentOnStartup: true,
 };
 
 const DesktopWindowBoundsDocument = Schema.Struct({
@@ -118,6 +122,7 @@ const DesktopSettingsDocument = Schema.Struct({
   wslMode: optionalReadableKey(Schema.Literals(["local", "wsl"])),
   wslDistro: optionalReadableKey(Schema.NullOr(Schema.String)),
   wslOnly: optionalReadableKey(Schema.Boolean),
+  promptEnvironmentOnStartup: optionalReadableKey(Schema.Boolean),
 });
 
 type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
@@ -191,6 +196,14 @@ export class DesktopAppSettings extends Context.Service<
     readonly setWslOnly: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setPromptEnvironmentOnStartup: (
+      enabled: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setLaunchEnvironment: (input: {
+      readonly mode: DesktopLaunchEnvironmentMode;
+      readonly distro: string | null;
+      readonly promptOnStartup?: boolean;
+    }) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly applyWslWindowsFallback: Effect.Effect<
       DesktopSettingsChange,
       DesktopSettingsWriteError
@@ -253,6 +266,7 @@ function normalizeDesktopSettingsDocument(
     wslBackendEnabled,
     wslDistro: normalizeWslDistro(parsed.wslDistro),
     wslOnly: parsed.wslOnly === true,
+    promptEnvironmentOnStartup: parsed.promptEnvironmentOnStartup !== false,
   };
 }
 
@@ -301,6 +315,9 @@ function toDesktopSettingsDocument(
   }
   if (settings.wslOnly !== defaults.wslOnly) {
     document.wslOnly = settings.wslOnly;
+  }
+  if (settings.promptEnvironmentOnStartup !== defaults.promptEnvironmentOnStartup) {
+    document.promptEnvironmentOnStartup = settings.promptEnvironmentOnStartup;
   }
 
   return document;
@@ -390,6 +407,51 @@ function setWslOnly(settings: DesktopSettings, enabled: boolean): DesktopSetting
         ...settings,
         wslOnly: enabled,
       };
+}
+
+function setPromptEnvironmentOnStartup(
+  settings: DesktopSettings,
+  enabled: boolean,
+): DesktopSettings {
+  return settings.promptEnvironmentOnStartup === enabled
+    ? settings
+    : {
+        ...settings,
+        promptEnvironmentOnStartup: enabled,
+      };
+}
+
+function setLaunchEnvironment(
+  settings: DesktopSettings,
+  input: {
+    readonly mode: DesktopLaunchEnvironmentMode;
+    readonly distro: string | null;
+    readonly promptOnStartup?: boolean;
+  },
+): DesktopSettings {
+  const nextWslBackendEnabled = input.mode !== "windows";
+  const nextWslOnly = input.mode === "wsl-only";
+  const nextDistro =
+    input.mode === "windows" ? settings.wslDistro : normalizeWslDistro(input.distro);
+  const nextPrompt =
+    input.promptOnStartup === undefined
+      ? settings.promptEnvironmentOnStartup
+      : input.promptOnStartup;
+  if (
+    settings.wslBackendEnabled === nextWslBackendEnabled &&
+    settings.wslOnly === nextWslOnly &&
+    settings.wslDistro === nextDistro &&
+    settings.promptEnvironmentOnStartup === nextPrompt
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    wslBackendEnabled: nextWslBackendEnabled,
+    wslOnly: nextWslOnly,
+    wslDistro: nextDistro,
+    promptEnvironmentOnStartup: nextPrompt,
+  };
 }
 
 function setLocalEnvironmentEnabled(settings: DesktopSettings, enabled: boolean): DesktopSettings {
@@ -608,6 +670,22 @@ export const make = Effect.gen(function* () {
 
       return yield* persist((settings) => setWslOnly(settings, enabled));
     }),
+    setPromptEnvironmentOnStartup: Effect.fn("desktop.settings.setPromptEnvironmentOnStartup")(
+      function* (enabled) {
+        yield* Effect.annotateCurrentSpan({ enabled });
+
+        return yield* persist((settings) => setPromptEnvironmentOnStartup(settings, enabled));
+      },
+    ),
+    setLaunchEnvironment: Effect.fn("desktop.settings.setLaunchEnvironment")(function* (input) {
+      yield* Effect.annotateCurrentSpan({
+        mode: input.mode,
+        distro: input.distro ?? null,
+        promptOnStartup: input.promptOnStartup ?? null,
+      });
+
+      return yield* persist((settings) => setLaunchEnvironment(settings, input));
+    }),
     setCustomFrontend: Effect.fn("desktop.settings.setCustomFrontend")((customFrontend) =>
       persist((settings) => ({ ...settings, customFrontend })),
     ),
@@ -676,6 +754,16 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setWslOnly: Effect.fn("DesktopAppSettings.setWslOnly")(function (enabled) {
           return update((settings) => setWslOnly(settings, enabled));
         }),
+        setPromptEnvironmentOnStartup: Effect.fn(
+          "DesktopAppSettings.setPromptEnvironmentOnStartup",
+        )(function (enabled) {
+          return update((settings) => setPromptEnvironmentOnStartup(settings, enabled));
+        }),
+        setLaunchEnvironment: Effect.fn("DesktopAppSettings.setLaunchEnvironment")(
+          function (input) {
+            return update((settings) => setLaunchEnvironment(settings, input));
+          },
+        ),
         setCustomFrontend: Effect.fn("DesktopAppSettings.setCustomFrontend")((customFrontend) =>
           update((settings) => ({ ...settings, customFrontend })),
         ),

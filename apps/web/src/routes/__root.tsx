@@ -35,6 +35,7 @@ import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepA
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
 import { isShellLessPage } from "../components/sidebar/mainAppLocation";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
+import { RuntimeEnvironmentSwitcherHost } from "../components/environment/RuntimeEnvironmentSwitcherDialog";
 import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { Button } from "../components/ui/button";
@@ -60,6 +61,9 @@ import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
+    if (isElectron && location.pathname === "/launch-picker") {
+      return { authGateState: { status: "authenticated" as const } };
+    }
     const authGateState = await resolveInitialServerAuthGateState();
     if (
       authGateState.status === "authenticated" &&
@@ -135,6 +139,7 @@ function RootRouteBranch() {
       {/* Pairing links confirm through ConfirmDialogHost, so this mounts alongside it. */}
       <DesktopWebLinkCoordinator />
       {isElectron ? <RunningThreadKeepAlive /> : null}
+      {isElectron ? <RuntimeEnvironmentSwitcherHost /> : null}
       <SnapShotCoordinator />
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
@@ -170,10 +175,7 @@ function RootRouteBranch() {
           {appShell}
         </>
       ) : (
-        <FirstRunGate
-          enabled={primaryEnvironmentAuthenticated}
-          hostedStatic={false}
-        >
+        <FirstRunGate enabled={primaryEnvironmentAuthenticated} hostedStatic={false}>
           {appHosts}
           <EventRouter skipInitialBootstrapNavigation={returningFromWelcome} />
           {appShell}
