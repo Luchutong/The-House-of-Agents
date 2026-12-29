@@ -2586,22 +2586,8 @@ export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input: 
   readonly arch: typeof BuildArch.Type;
   readonly verbose: boolean;
 }) {
-  if (input.platform !== "mac") return;
-  const path = yield* Path.Path;
-  yield* runCommand(
-    ChildProcess.make(
-      "node",
-      [
-        path.join(input.repoRoot, "apps/desktop/scripts/build-apple-speech.mjs"),
-        "--arch",
-        input.arch,
-        "--output",
-        path.join(input.stageResourcesDir, "apple-speech", "t3-apple-speech"),
-      ],
-      { cwd: input.repoRoot },
-    ),
-    { label: "build macOS Apple Speech helper", verbose: input.verbose },
-  );
+  // Apple Speech helper is pruned in the offline edition.
+  void input;
 });
 
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
