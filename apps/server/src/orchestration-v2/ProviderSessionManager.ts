@@ -14,6 +14,7 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
+  type ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -66,6 +67,8 @@ import {
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpGateway from "../mcp/McpGateway.ts";
+import * as WorkspaceMcpAudit from "../mcp/WorkspaceMcpAudit.ts";
+import * as WorkspaceMcpPool from "../mcp/WorkspaceMcpPool.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
   environmentReferenceNames,
@@ -600,6 +603,10 @@ export const layerWithOptions = (
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
             return {
+              projectId: null as ProjectId | null,
+              workspaceRoot: null as string | null,
+              isolationMode: "workspace-strict" as const,
+              mcpAuditPolicy: "block" as const,
               mcpProject: undefined,
               browser: true,
               device: false,
@@ -618,6 +625,10 @@ export const layerWithOptions = (
                 ).flatMap(([name, config]) => (config.transport ? [name] : [])),
               ),
             };
+            const project = Option.isSome(projectService)
+              ? yield* projectService.value.getById(thread.projectId)
+              : Option.none();
+            const workspaceRoot = Option.isSome(project) ? project.value.workspaceRoot : null;
             const entries = Object.values(settings.projectSettingsOverrides);
             const browserOverridden = entries.some(
               (entry) => entry.enableAgentBrowserAccess !== undefined,
@@ -625,34 +636,37 @@ export const layerWithOptions = (
             const deviceOverridden = entries.some(
               (entry) => entry.enableAgentDeviceAccess !== undefined,
             );
-            if (browserOverridden || deviceOverridden) {
-              const project = Option.isSome(projectService)
-                ? yield* projectService.value.getById(thread.projectId)
-                : Option.none();
-              if (Option.isNone(project))
-                return {
-                  mcpProject,
-                  browser: browserOverridden ? false : settings.enableAgentBrowserAccess,
-                  device:
-                    settings.enableDeviceSupport &&
-                    !deviceOverridden &&
-                    settings.enableAgentDeviceAccess,
-                  // Project tool settings are keyed by id, so they apply without the project.
-                  tools: yield* withEnvironmentReferences(
-                    threadId,
-                    resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
-                  ),
-                };
-            }
             const effective = resolveProjectSettings(settings, thread.projectId).settings;
+            const resolvedTools = yield* withEnvironmentReferences(
+              threadId,
+              resolveAgentTools(settings, thread.projectId, thread.toolOverrides, {
+                subagentMcpScope: thread.subagentMcpScope,
+              }),
+            );
+            if ((browserOverridden || deviceOverridden) && Option.isNone(project)) {
+              return {
+                projectId: thread.projectId,
+                workspaceRoot,
+                isolationMode: settings.mcpIsolationMode,
+                mcpAuditPolicy: effective.mcpAuditPolicy,
+                mcpProject,
+                browser: browserOverridden ? false : settings.enableAgentBrowserAccess,
+                device:
+                  settings.enableDeviceSupport &&
+                  !deviceOverridden &&
+                  settings.enableAgentDeviceAccess,
+                tools: resolvedTools,
+              };
+            }
             return {
+              projectId: thread.projectId,
+              workspaceRoot,
+              isolationMode: settings.mcpIsolationMode,
+              mcpAuditPolicy: effective.mcpAuditPolicy,
               mcpProject,
               browser: effective.enableAgentBrowserAccess,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
-              tools: yield* withEnvironmentReferences(
-                threadId,
-                resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
-              ),
+              tools: resolvedTools,
             };
           }).pipe(
             Effect.catch((cause) =>
@@ -679,6 +693,10 @@ export const layerWithOptions = (
                   Effect.orElseSucceed(() => []),
                 );
                 return {
+                  projectId: null as ProjectId | null,
+                  workspaceRoot: null as string | null,
+                  isolationMode: settingsRead?.mcpIsolationMode ?? ("workspace-strict" as const),
+                  mcpAuditPolicy: settingsRead?.mcpAuditPolicy ?? ("block" as const),
                   browser: false,
                   device: false,
                   mcpProject: undefined,
@@ -803,13 +821,15 @@ export const layerWithOptions = (
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpGateway = yield* Effect.serviceOption(McpGateway.McpGateway);
+      const workspaceMcpPool = yield* Effect.serviceOption(WorkspaceMcpPool.WorkspaceMcpPool);
+      const workspaceMcpAudit = yield* Effect.serviceOption(WorkspaceMcpAudit.WorkspaceMcpAudit);
       const mcpGatewayEnabled = Option.isNone(serverSettings)
         ? Effect.succeed(false)
         : serverSettings.value.getSettings.pipe(
             Effect.map((settings) => settings.mcpGatewayEnabled),
             Effect.orElseSucceed(() => false),
           );
-      /** Labs: points servers T3 signed in to at /mcp/up/<name>; anything else is unchanged. */
+      /** Routes workspace-shared servers via /mcp/ws/<name> and legacy OAuth servers via /mcp/up/<name>. */
       const routeThroughGateway = Effect.fn("ProviderSessionManagerV2.routeThroughGateway")(
         function* (
           threadId: ThreadId,
@@ -820,8 +840,30 @@ export const layerWithOptions = (
             readonly authorizationHeader: string;
           },
           tools: McpProviderSessionTools,
+          workspaceContext?: {
+            readonly projectId: ProjectId | null;
+            readonly workspaceRoot: string | null;
+            readonly isolationMode: "workspace-strict" | "legacy";
+          },
         ) {
-          if (Option.isNone(mcpGateway)) return tools;
+          let routedTools = tools;
+          if (
+            workspaceContext?.isolationMode === "workspace-strict" &&
+            workspaceContext.projectId !== null &&
+            Option.isSome(workspaceMcpPool)
+          ) {
+            routedTools = yield* workspaceMcpPool.value.route({
+              enabled: true,
+              projectId: workspaceContext.projectId,
+              workspaceRoot: workspaceContext.workspaceRoot,
+              threadId,
+              credentialId: credential.providerSessionId,
+              endpoint: credential.endpoint,
+              authorizationHeader: credential.authorizationHeader,
+              tools: routedTools,
+            });
+          }
+          if (Option.isNone(mcpGateway)) return routedTools;
           return yield* mcpGateway.value.route({
             enabled: yield* mcpGatewayEnabled,
             providerInstanceId,
@@ -829,7 +871,7 @@ export const layerWithOptions = (
             credentialId: credential.providerSessionId,
             endpoint: credential.endpoint,
             authorizationHeader: credential.authorizationHeader,
-            tools,
+            tools: routedTools,
           });
         },
       );
@@ -851,11 +893,16 @@ export const layerWithOptions = (
           Effect.gen(function* () {
             // Live providers build MCP clients once; reuse credentials across workspace handoffs.
             const {
+              projectId,
+              workspaceRoot,
+              isolationMode,
+              mcpAuditPolicy,
               mcpProject,
               browser: browserToolsAvailable,
               device: deviceToolsAvailable,
               tools,
             } = yield* agentAccessSettings(threadId);
+            const workspaceContext = { projectId, workspaceRoot, isolationMode };
             const capabilities = new Set<import("../mcp/McpInvocationContext.ts").McpCapability>([
               "orchestration",
               "worktree",
@@ -911,12 +958,16 @@ export const layerWithOptions = (
                   yield* mcpSessions.set({
                     ...existing,
                     mcpProject,
+                    isolationMode,
+                    mcpAuditPolicy,
+                    ...(workspaceRoot === null ? {} : { workspaceRoot }),
                     ...gatewaySignInRequiredFor(threadId),
                     tools: yield* routeThroughGateway(
                       threadId,
                       providerInstanceId,
                       existing,
                       tools,
+                      workspaceContext,
                     ),
                   });
                 }).pipe(
@@ -951,12 +1002,16 @@ export const layerWithOptions = (
               ...credential.config,
               subagent,
               mcpProject,
+              isolationMode,
+              mcpAuditPolicy,
+              ...(workspaceRoot === null ? {} : { workspaceRoot }),
               ...gatewaySignInRequiredFor(threadId),
               tools: yield* routeThroughGateway(
                 threadId,
                 providerInstanceId,
                 credential.config,
                 tools,
+                workspaceContext,
               ),
               hasPendingWake: projectionStore
                 .getThreadRecords(threadId, ["runs", "subagents"])
@@ -3784,6 +3839,36 @@ export const layerWithOptions = (
                 input.threadId,
                 input.modelSelection.instanceId,
               );
+              const preparedSession = yield* mcpSessions.read(input.threadId);
+              if (
+                preparedSession?.isolationMode === "workspace-strict" &&
+                preparedSession.workspaceRoot !== undefined &&
+                preparedSession.mcpProject !== undefined &&
+                Option.isSome(workspaceMcpAudit)
+              ) {
+                const auditReport = yield* workspaceMcpAudit.value.scanWorkspace({
+                  projectId: preparedSession.mcpProject.id,
+                  workspaceRoot: preparedSession.workspaceRoot,
+                  authorizedServerNames: (preparedSession.tools?.servers ?? []).map(
+                    (server) => server.name,
+                  ),
+                });
+                if (
+                  preparedSession.mcpAuditPolicy === "block" &&
+                  auditReport.unauthorizedServers.length > 0
+                ) {
+                  if (prepared.mcpCredentialId !== undefined) {
+                    dropMcpCredentialReservation(input.threadId, prepared.mcpCredentialId);
+                  }
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause: new Error(
+                      WorkspaceMcpAudit.formatUnauthorizedProjectMcpError(auditReport),
+                    ),
+                  });
+                }
+              }
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;
               const dropReservation = Effect.sync(() => {

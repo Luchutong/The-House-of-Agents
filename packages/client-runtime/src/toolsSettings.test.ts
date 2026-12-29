@@ -5,7 +5,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { isAgentMcpServerInT3 } from "./toolsSettings.ts";
+import { hasToolsSettings, isAgentMcpServerInT3 } from "./toolsSettings.ts";
 
 const transport = { type: "http", url: "https://tracker.example/mcp", headers: [] } as const;
 const agentServer = (
@@ -67,5 +67,26 @@ describe("isAgentMcpServerInT3", () => {
         isAgentMcpServerInT3(agentServer("s", found), { s: { enabled: true, transport: own } }),
       ).toBe(expected);
     }
+  });
+});
+
+describe("hasToolsSettings", () => {
+  it("keeps Tools settings always visible regardless of isolation mode or Labs gateway flag", () => {
+    expect(
+      hasToolsSettings({
+        mcpGatewayEnabled: false,
+        mcpIsolationMode: "workspace-strict",
+        disabledAgentMcpServers: [],
+        mcpServers: {},
+      }),
+    ).toBe(true);
+    expect(
+      hasToolsSettings({
+        mcpGatewayEnabled: false,
+        mcpIsolationMode: "legacy",
+        disabledAgentMcpServers: [],
+        mcpServers: {},
+      }),
+    ).toBe(true);
   });
 });

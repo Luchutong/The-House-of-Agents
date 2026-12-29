@@ -16,6 +16,7 @@ import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 import {
   type AcpRegistrySearchAgent,
   AuthProvidersManageScope,
+  CORE_CTF_PROVIDER_DRIVERS,
   ProviderInstanceId,
   ProviderDriverKind,
   type EnvironmentId,
@@ -66,14 +67,22 @@ import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 
 const INSTANCE_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
-const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
+const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const DEFAULT_DRIVER_OPTION = providerClients.definitions[0]!;
 const DRIVER_OPTIONS = providerClients.definitions.filter(
   (option) => option.driverKind !== ACP_REGISTRY_DRIVER_KIND,
 );
-const FEATURED_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured !== false);
-const MORE_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured === false);
+const FEATURED_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) =>
+  CORE_CTF_PROVIDER_DRIVERS.has(option.driverKind),
+).toSorted((a, b) => {
+  const rank = (kind: string) =>
+    kind === "claudeAgent" ? 0 : kind === "codex" ? 1 : kind === "antigravity" ? 2 : 3;
+  return rank(a.driverKind) - rank(b.driverKind);
+});
+const MORE_DRIVER_OPTIONS = DRIVER_OPTIONS.filter(
+  (option) => !CORE_CTF_PROVIDER_DRIVERS.has(option.driverKind),
+);
 const EMPTY_CONFIG_DRAFT: Record<string, unknown> = {};
 function validateInstanceId(
   id: string,

@@ -1945,14 +1945,16 @@ function codexThreadRuntimeParams(input: {
           }),
       ...mcpServerConfig,
       // A partial entry for a server Codex has no definition of fails the thread, so only the
-      // names its config defines are switched off.
+      // names its config defines are switched off. In workspace-strict mode, disable every
+      // config.toml / project-discovered server outside the workspace whitelist.
       ...Object.fromEntries(
-        (tools.disabledAgentMcpServers ?? [])
-          .filter(
-            (name) =>
-              (input.mcpServerNames?.all ?? []).includes(name) &&
-              !Object.hasOwn(mcpServerConfig, `mcp_servers.${name}`),
-          )
+        (mcpSession?.isolationMode === "workspace-strict"
+          ? (input.mcpServerNames?.all ?? [])
+          : (tools.disabledAgentMcpServers ?? []).filter((name) =>
+              (input.mcpServerNames?.all ?? []).includes(name),
+            )
+        )
+          .filter((name) => !Object.hasOwn(mcpServerConfig, `mcp_servers.${name}`))
           .map((name) => [`mcp_servers.${name}.enabled`, false]),
       ),
       // Thread config is Codex's session-flags layer, which its skill rules

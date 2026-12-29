@@ -72,6 +72,7 @@ import { UsageAccessReads } from "../usage/UsageAccessReads";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { ClaudeApiPresetSection, ProviderRoleSection } from "./ClaudeApiPresetSection";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import {
   type CustomModelSave,
@@ -1485,6 +1486,21 @@ export function ProviderInstanceCard({
           />
         ) : null}
       </SettingsSection>
+
+      <ProviderRoleSection
+        instance={instance}
+        models={liveProvider?.models ?? []}
+        readOnly={readOnly}
+        onUpdate={onUpdate}
+      />
+
+      {instance.driver === "claudeAgent" ? (
+        <ClaudeApiPresetSection
+          instance={instance}
+          readOnly={readOnly || instanceLocks?.wholeEnvironment === true}
+          onUpdate={onUpdate}
+        />
+      ) : null}
 
       {setup || environmentFields.length > 0 ? (
         <SettingsSection title={gt`Setup`}>

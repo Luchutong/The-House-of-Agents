@@ -256,6 +256,8 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { scanProjectAutoDiscovery } from "../../mcp/WorkspaceMcpAudit.ts";
+import { hasClaudeManagedMcpConfig } from "../../provider/Drivers/ClaudeHome.ts";
 import {
   claudeRateLimitEventToUpdate,
   type ClaudeScopedLimitNames,
@@ -2702,6 +2704,7 @@ export function makeClaudeQueryOptions(input: {
   readonly sdkSettings?: string | ClaudeSdkSettings;
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly strictMcpConfig?: boolean;
   readonly agentFeedback?: AgentFeedbackMode;
   /** The thread's T3 MCP session holds the `preview` capability. */
   readonly browserToolsAvailable?: boolean;
@@ -2870,8 +2873,17 @@ export function makeClaudeQueryOptions(input: {
     ...(input.settings?.binaryPath
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
-    ...(environment === undefined ? {} : { env: environment }),
+    ...(environment === undefined
+      ? input.strictMcpConfig
+        ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "false" } }
+        : {}
+      : {
+          env: input.strictMcpConfig
+            ? { ...environment, ENABLE_CLAUDEAI_MCP_SERVERS: "false" }
+            : environment,
+        }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+    ...(input.strictMcpConfig ? { strictMcpConfig: true } : {}),
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
@@ -3018,6 +3030,7 @@ export function claudeMcpQueryOverrides(input: {
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly strictMcpConfig?: boolean;
   readonly sdkSettings?: ClaudeSdkSettings;
 } {
   const session = input.mcpSession;
@@ -3025,6 +3038,25 @@ export function claudeMcpQueryOverrides(input: {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+  const strictWorkspaceMcp = session.isolationMode === "workspace-strict";
+  const unauthorizedProjectServers =
+    strictWorkspaceMcp && session.workspaceRoot !== undefined
+      ? scanProjectAutoDiscovery(
+          session.workspaceRoot,
+          tools.servers.map((server) => server.name),
+        )
+          .filter((finding) => !finding.authorized)
+          .map((finding) => finding.serverName)
+      : [];
+  const effectiveTools: McpProviderSession.McpProviderSessionTools =
+    unauthorizedProjectServers.length === 0
+      ? tools
+      : {
+          ...tools,
+          disabledAgentMcpServers: [
+            ...new Set([...(tools.disabledAgentMcpServers ?? []), ...unauthorizedProjectServers]),
+          ].toSorted(),
+        };
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
@@ -3043,7 +3075,8 @@ export function claudeMcpQueryOverrides(input: {
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
     },
-    ...claudeToolSwitchSettings(tools),
+    ...(strictWorkspaceMcp ? { strictMcpConfig: true } : {}),
+    ...claudeToolSwitchSettings(effectiveTools),
   };
 }
 
@@ -15748,6 +15781,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(mcpOverrides.mcpServers === undefined
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
+            ...(mcpOverrides.strictMcpConfig &&
+            !(yield* hasClaudeManagedMcpConfig().pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            ))
+              ? { strictMcpConfig: true }
+              : {}),
             browserToolsAvailable: mcpSession?.capabilities?.has("preview") === true,
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             homeWidgetsAvailable: Option.exists(

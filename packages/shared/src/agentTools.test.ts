@@ -30,13 +30,14 @@ const supabase: McpServerConfig = {
 };
 
 describe("project tools overrides", () => {
-  it("merges servers per name so environment servers still reach the project", () => {
+  it("merges servers per name in legacy mode so environment servers still reach the project", () => {
     const projectSupabase: McpServerConfig = {
       enabled: true,
       transport: { ...supabase.transport, args: ["--project-ref", "project-db"] } as never,
     };
     const settings = {
       ...DEFAULT_SERVER_SETTINGS,
+      mcpIsolationMode: "legacy" as const,
       mcpServers: { linear, supabase, sentry: linear },
       projectSettingsOverrides: {
         [projectId]: {
@@ -89,6 +90,29 @@ describe("project tools overrides", () => {
       "grill-me",
       "prepare-pr",
     ]);
+  });
+
+  it("defaults global registry servers to disabled in workspace-strict mode until whitelisted", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: { linear, supabase },
+      projectSettingsOverrides: {
+        [projectId]: {
+          mcpServers: {
+            supabase: { enabled: true, sharing: "workspace" },
+          },
+        },
+      },
+    } satisfies ServerSettings;
+
+    const resolvedA = resolveProjectSettings(settings, projectId);
+    expect(resolvedA.settings.mcpServers.linear?.enabled).toBe(false);
+    expect(resolvedA.settings.mcpServers.supabase?.enabled).toBe(true);
+    expect(resolvedA.settings.mcpServers.supabase?.sharing).toBe("workspace");
+
+    const resolvedB = resolveProjectSettings(settings, ProjectId.make("project-b"));
+    expect(resolvedB.settings.mcpServers.linear?.enabled).toBe(false);
+    expect(resolvedB.settings.mcpServers.supabase?.enabled).toBe(false);
   });
 });
 

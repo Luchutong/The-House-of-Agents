@@ -104,9 +104,31 @@ export type McpHttpTransport = typeof McpHttpTransport.Type;
 export const McpServerTransport = Schema.Union([McpStdioTransport, McpHttpTransport]);
 export type McpServerTransport = typeof McpServerTransport.Type;
 
+export const McpIsolationMode = Schema.Literals(["workspace-strict", "legacy"]);
+export type McpIsolationMode = typeof McpIsolationMode.Type;
+
+export const McpServerSharingMode = Schema.Literals(["workspace", "session"]);
+export type McpServerSharingMode = typeof McpServerSharingMode.Type;
+
+export const McpAuditPolicy = Schema.Literals(["block", "warn"]);
+export type McpAuditPolicy = typeof McpAuditPolicy.Type;
+
+/**
+ * Narrowing scope for delegated subagents. In `workspace-strict` mode, a subagent
+ * can only inherit the workspace whitelist or narrow it (`"none"` or a subset of names);
+ * it can never enable a server outside the workspace whitelist.
+ */
+export const SubagentMcpScope = Schema.Union([
+  Schema.Literal("inherit"),
+  Schema.Literal("none"),
+  Schema.Array(McpServerName),
+]);
+export type SubagentMcpScope = typeof SubagentMcpScope.Type;
+
 export const McpServerConfig = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   transport: McpServerTransport,
+  sharing: Schema.optionalKey(McpServerSharingMode),
 });
 export type McpServerConfig = typeof McpServerConfig.Type;
 
@@ -118,6 +140,7 @@ export type McpServerConfig = typeof McpServerConfig.Type;
 export const McpServerProjectOverride = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   transport: Schema.optionalKey(McpServerTransport),
+  sharing: Schema.optionalKey(McpServerSharingMode),
 });
 export type McpServerProjectOverride = typeof McpServerProjectOverride.Type;
 
@@ -160,6 +183,7 @@ export type ThreadToolOverrides = typeof ThreadToolOverrides.Type;
 export interface ResolvedMcpServer {
   readonly name: McpServerName;
   readonly transport: McpServerTransport;
+  readonly sharing?: McpServerSharingMode;
 }
 
 /** Variables as a provider needs them; a redacted value that never materialized is dropped. */
@@ -216,11 +240,105 @@ export type AgentToolsSkill = typeof AgentToolsSkill.Type;
 export const AgentToolsList = Schema.Struct({
   mcpServers: Schema.Array(AgentToolsMcpServer),
   skills: Schema.Array(AgentToolsSkill),
+  mcpIsolationMode: Schema.optionalKey(McpIsolationMode),
 });
 export type AgentToolsList = typeof AgentToolsList.Type;
 
 export class AgentToolsListError extends Schema.TaggedError<AgentToolsListError>()(
   "AgentToolsListError",
+  {
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+// ── Workspace-scoped MCP runtime pool status & controls ──────────────
+
+export const WorkspaceMcpRuntimeStatus = Schema.Literals([
+  "idle",
+  "starting",
+  "running",
+  "failed",
+  "stopped",
+]);
+export type WorkspaceMcpRuntimeStatus = typeof WorkspaceMcpRuntimeStatus.Type;
+
+export const WorkspaceMcpServerState = Schema.Struct({
+  name: McpServerName,
+  transportType: Schema.Literals(["stdio", "http"]),
+  sharing: McpServerSharingMode,
+  status: WorkspaceMcpRuntimeStatus,
+  activeClients: Schema.Number,
+  toolCount: Schema.optionalKey(Schema.Number),
+  pid: Schema.optionalKey(Schema.Number),
+  startedAt: Schema.optionalKey(Schema.String),
+  lastError: Schema.optionalKey(Schema.String),
+});
+export type WorkspaceMcpServerState = typeof WorkspaceMcpServerState.Type;
+
+export const WorkspaceMcpStatusInput = Schema.Struct({
+  projectId: ProjectId,
+});
+export type WorkspaceMcpStatusInput = typeof WorkspaceMcpStatusInput.Type;
+
+export const ProjectAutoDiscoveryFindingKind = Schema.Literals([
+  "mcp-json",
+  "claude-project-settings",
+  "codex-project-config",
+  "cursor-project-mcp",
+]);
+export type ProjectAutoDiscoveryFindingKind = typeof ProjectAutoDiscoveryFindingKind.Type;
+
+export const ProjectAutoDiscoveryFinding = Schema.Struct({
+  sourceFile: Schema.String,
+  serverName: Schema.String,
+  kind: ProjectAutoDiscoveryFindingKind,
+  authorized: Schema.Boolean,
+});
+export type ProjectAutoDiscoveryFinding = typeof ProjectAutoDiscoveryFinding.Type;
+
+export const UnauthorizedMcpServer = Schema.Struct({
+  name: Schema.String,
+  source: Schema.String,
+  detail: Schema.String,
+});
+export type UnauthorizedMcpServer = typeof UnauthorizedMcpServer.Type;
+
+export const WorkspaceMcpAuditStatus = Schema.Literals([
+  "verified",
+  "unauthorized_detected",
+  "unverifiable",
+]);
+export type WorkspaceMcpAuditStatus = typeof WorkspaceMcpAuditStatus.Type;
+
+export const WorkspaceMcpAuditReport = Schema.Struct({
+  projectId: ProjectId,
+  workspaceRoot: Schema.String,
+  verified: Schema.Boolean,
+  verificationStatus: WorkspaceMcpAuditStatus,
+  authorizedServerNames: Schema.Array(Schema.String),
+  projectFindings: Schema.Array(ProjectAutoDiscoveryFinding),
+  unauthorizedServers: Schema.Array(UnauthorizedMcpServer),
+  checkedAt: Schema.String,
+});
+export type WorkspaceMcpAuditReport = typeof WorkspaceMcpAuditReport.Type;
+
+export const WorkspaceMcpStatus = Schema.Struct({
+  projectId: ProjectId,
+  isolationMode: McpIsolationMode,
+  servers: Schema.Array(WorkspaceMcpServerState),
+  audit: Schema.optionalKey(WorkspaceMcpAuditReport),
+});
+export type WorkspaceMcpStatus = typeof WorkspaceMcpStatus.Type;
+
+export const WorkspaceMcpServerActionInput = Schema.Struct({
+  projectId: ProjectId,
+  server: McpServerName,
+});
+export type WorkspaceMcpServerActionInput = typeof WorkspaceMcpServerActionInput.Type;
+
+export class WorkspaceMcpError extends Schema.TaggedError<WorkspaceMcpError>()(
+  "WorkspaceMcpError",
   {
     message: TrimmedNonEmptyString,
     cause: Schema.optional(Schema.Defect()),

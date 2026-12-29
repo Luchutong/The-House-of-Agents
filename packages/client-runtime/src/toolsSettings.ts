@@ -39,13 +39,13 @@ export interface GroupedMcpServers {
 
 /** Whether Settings → Tools has anything to show for an environment's settings. */
 export function hasToolsSettings(
-  settings: Pick<ServerSettings, "mcpGatewayEnabled" | "disabledAgentMcpServers" | "mcpServers">,
+  _settings?: Pick<
+    ServerSettings,
+    "mcpGatewayEnabled" | "mcpIsolationMode" | "disabledAgentMcpServers" | "mcpServers"
+  >,
 ): boolean {
-  return (
-    settings.mcpGatewayEnabled ||
-    settings.disabledAgentMcpServers.length > 0 ||
-    Object.keys(settings.mcpServers).length > 0
-  );
+  // Workspace MCP isolation & server registry are core first-class settings, always visible.
+  return true;
 }
 
 /** Own entries only: a name such as `constructor` would otherwise read `Object.prototype`. */

@@ -42,6 +42,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceMcpPool from "../mcp/WorkspaceMcpPool.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -971,6 +972,10 @@ export const make = Effect.gen(function* () {
       }
       yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
       if (isFirstDelete) {
+        const pool = yield* Effect.serviceOption(WorkspaceMcpPool.WorkspaceMcpPool);
+        if (Option.isSome(pool)) {
+          yield* pool.value.stopWorkspace(projectId).pipe(Effect.ignoreCause);
+        }
         yield* clearProjectSettingsOverrides(projectId);
       }
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);

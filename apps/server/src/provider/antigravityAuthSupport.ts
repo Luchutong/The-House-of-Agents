@@ -327,11 +327,10 @@ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkE
   }
 }
 
-const antigravityUserConfigFiles = [
-  ["AGENTS.md"],
-  ["GEMINI.md"],
-  ["config", "mcp_config.json"],
-] as const;
+const antigravityUserConfigFiles = (isolateGlobalMcp: boolean) =>
+  isolateGlobalMcp
+    ? ([["AGENTS.md"], ["GEMINI.md"]] as const)
+    : ([["AGENTS.md"], ["GEMINI.md"], ["config", "mcp_config.json"]] as const);
 
 const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
@@ -479,6 +478,7 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   readonly userHome: string;
   readonly platform: NodeJS.Platform;
   readonly linkSkillDirectories: boolean;
+  readonly isolateGlobalMcp?: boolean;
 }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -497,7 +497,7 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
     // File symlinks need elevation or Developer Mode on Windows, so config files are copied there.
     ...(input.platform === "win32"
       ? []
-      : antigravityUserConfigFiles.map(
+      : antigravityUserConfigFiles(input.isolateGlobalMcp === true).map(
           (segments) =>
             [
               path.join(input.profileDirectory, ...segments),
@@ -559,6 +559,7 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
     readonly profileDirectory: string;
     readonly userHome: string;
     readonly clearLegacySkillsCopy: boolean;
+    readonly isolateGlobalMcp?: boolean;
   }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -570,7 +571,7 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
       ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
     };
     if (input.clearLegacySkillsCopy) delete copies["config/skills.json"];
-    for (const segments of antigravityUserConfigFiles) {
+    for (const segments of antigravityUserConfigFiles(input.isolateGlobalMcp === true)) {
       const key = segments.join("/");
       const link = path.join(input.profileDirectory, ...segments);
       const target = path.join(input.userHome, ".gemini", ...segments);
@@ -624,6 +625,8 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  /** When true (default in workspace-strict mode), do not inherit host ~/.gemini/config/mcp_config.json. */
+  readonly isolateGlobalMcp?: boolean;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
@@ -740,6 +743,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
+  const isolateGlobalMcp = input.isolateGlobalMcp ?? false;
   const skillsSync = yield* syncAntigravityUserSkillsConfig({
     profileDirectory: geminiHome,
     userHome,
@@ -749,13 +753,25 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     userHome,
     platform,
     linkSkillDirectories: skillsSync !== "synced",
+    isolateGlobalMcp,
   });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({
       profileDirectory: geminiHome,
       userHome,
       clearLegacySkillsCopy: skillsSync !== "failed",
+      isolateGlobalMcp,
     });
+  }
+  if (isolateGlobalMcp) {
+    const profileMcpConfigPath = path.join(geminiHome, "config", "mcp_config.json");
+    yield* fs
+      .makeDirectory(path.dirname(profileMcpConfigPath), { recursive: true })
+      .pipe(
+        Effect.andThen(fs.remove(profileMcpConfigPath).pipe(Effect.ignore)),
+        Effect.andThen(fs.writeFileString(profileMcpConfigPath, '{ "mcpServers": {} }\n')),
+        Effect.ignore,
+      );
   }
   return profile;
 });

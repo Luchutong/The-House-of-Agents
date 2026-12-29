@@ -1566,6 +1566,22 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.mcpGatewaySignOut,
       onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
     }),
+    workspaceMcpStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:workspace-mcp-status",
+      tag: WS_METHODS.workspaceMcpStatus,
+      refreshTrigger: ({ environmentId, input }) =>
+        projectMcpGatewayInputs(JSON.stringify([environmentId, input.projectId])),
+    }),
+    workspaceMcpRestart: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workspace-mcp-restart",
+      tag: WS_METHODS.workspaceMcpRestart,
+      onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
+    }),
+    workspaceMcpStop: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workspace-mcp-stop",
+      tag: WS_METHODS.workspaceMcpStop,
+      onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
+    }),
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,

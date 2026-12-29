@@ -19,6 +19,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  CORE_CTF_PROVIDER_DRIVERS,
   defaultInstanceIdForDriver,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
@@ -40,7 +41,7 @@ import {
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Result from "effect/Result";
-import { PlusIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from "lucide-react";
 import { useContext, useRef, useState, type ReactNode } from "react";
 import { getMessages, msg, plural, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../../i18n/messages";
@@ -1042,6 +1043,20 @@ export function EnvironmentProviderSettings({
     );
   };
 
+  const [showOtherProviders, setShowOtherProviders] = useState(false);
+  const coreRows = rows.filter(
+    (row) =>
+      CORE_CTF_PROVIDER_DRIVERS.has(row.driver) ||
+      (row.explicitInstance !== undefined && resolveProviderInstanceEnabled(row.explicitInstance)),
+  );
+  const otherRows = rows.filter(
+    (row) =>
+      !CORE_CTF_PROVIDER_DRIVERS.has(row.driver) &&
+      !(row.explicitInstance !== undefined && resolveProviderInstanceEnabled(row.explicitInstance)),
+  );
+  const isOtherSelected = otherRows.some((row) => row.instanceId === selectedRow?.instanceId);
+  const otherExpanded = showOtherProviders || isOtherSelected;
+
   return (
     <>
       <SettingsSection
@@ -1128,7 +1143,31 @@ export function EnvironmentProviderSettings({
               className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
               <div className="divide-y divide-border/50">
-                {rows.map((row) => renderProviderInstance(row, "list"))}
+                {coreRows.map((row) => renderProviderInstance(row, "list"))}
+                {otherRows.length > 0 ? (
+                  <div>
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground sm:px-4"
+                      onClick={() => setShowOtherProviders((prev) => !prev)}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {otherExpanded ? (
+                          <ChevronDownIcon className="size-3.5 shrink-0" />
+                        ) : (
+                          <ChevronRightIcon className="size-3.5 shrink-0" />
+                        )}
+                        <T>Other providers</T>
+                      </span>
+                      <span className="text-2xs tabular-nums">{otherRows.length}</span>
+                    </button>
+                    {otherExpanded ? (
+                      <div className="divide-y divide-border/50 border-t border-border/50">
+                        {otherRows.map((row) => renderProviderInstance(row, "list"))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
                 {canAddProvider ? (
                   <button
                     type="button"

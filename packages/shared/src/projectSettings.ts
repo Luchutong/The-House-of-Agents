@@ -1,6 +1,7 @@
 import {
   type DisabledSkills,
   type DisabledSkillsProjectOverride,
+  type McpIsolationMode,
   type McpServerConfig,
   type McpServerProjectOverrides,
   type McpServers,
@@ -130,13 +131,22 @@ function resolveProjectOverrides(
             : {}),
           ...stored,
         };
-  if (Object.keys(overrides).length === 0) {
+  const strictWorkspaceMcp = settings.mcpIsolationMode === "workspace-strict";
+  if (Object.keys(overrides).length === 0 && !strictWorkspaceMcp) {
     return { settings, sources: ENVIRONMENT_SOURCES, overrides: EMPTY_OVERRIDES };
   }
   const sources: Record<ProjectScopedServerSettingKey, ProjectSettingSource> = {
     ...ENVIRONMENT_SOURCES,
   };
   const effective: Record<string, unknown> = { ...settings };
+  if (strictWorkspaceMcp) {
+    effective.mcpServers = mergeProjectMcpServers(
+      settings.mcpServers,
+      overrides.mcpServers,
+      "workspace-strict",
+    );
+    if (overrides.mcpServers !== undefined) sources.mcpServers = "project";
+  }
   for (const key of PROJECT_SCOPED_SERVER_SETTING_KEYS) {
     if (!Object.hasOwn(overrides, key)) continue;
     const value = overrides[key];
@@ -146,8 +156,14 @@ function resolveProjectOverrides(
     // environment's entries instead of replacing the whole value, so a server
     // or skill added to the environment later still reaches the project.
     if (key === "mcpServers") {
-      effective[key] = mergeProjectMcpServers(settings.mcpServers, overrides.mcpServers);
-      sources[key] = "project";
+      if (!strictWorkspaceMcp) {
+        effective[key] = mergeProjectMcpServers(
+          settings.mcpServers,
+          overrides.mcpServers,
+          "legacy",
+        );
+        sources[key] = "project";
+      }
       continue;
     }
     if (key === "disabledSkills") {
@@ -204,24 +220,41 @@ function resolveProjectOverrides(
 }
 
 /**
- * The environment's servers with a project's entries applied by name: an
- * entry with a transport adds or replaces a server, one without only switches
- * the inherited server. A switch for a server the environment no longer has
- * is dropped.
+ * Merges project MCP overrides over environment servers by name.
+ * In `workspace-strict` mode, registry servers default to `enabled: false` until whitelisted in the project.
  */
 function mergeProjectMcpServers(
   environment: McpServers,
   project: McpServerProjectOverrides | undefined,
+  isolationMode: McpIsolationMode = "legacy",
 ): McpServers {
-  if (project === undefined) return environment;
-  const merged: Record<string, McpServerConfig> = { ...environment };
+  const merged: Record<string, McpServerConfig> =
+    isolationMode === "workspace-strict"
+      ? Object.fromEntries(
+          Object.entries(environment).map(([name, server]) => [
+            name,
+            { ...server, enabled: false },
+          ]),
+        )
+      : { ...environment };
+  if (project === undefined) return merged as McpServers;
   for (const [name, entry] of Object.entries(project)) {
     if (entry.transport !== undefined) {
-      merged[name] = { enabled: entry.enabled, transport: entry.transport };
+      merged[name] = {
+        enabled: entry.enabled,
+        transport: entry.transport,
+        ...(entry.sharing === undefined ? {} : { sharing: entry.sharing }),
+      };
       continue;
     }
     const inherited = Object.hasOwn(environment, name) ? environment[name] : undefined;
-    if (inherited !== undefined) merged[name] = { ...inherited, enabled: entry.enabled };
+    if (inherited !== undefined) {
+      merged[name] = {
+        ...inherited,
+        enabled: entry.enabled,
+        ...(entry.sharing === undefined ? {} : { sharing: entry.sharing }),
+      };
+    }
   }
   return merged as McpServers;
 }

@@ -144,6 +144,7 @@ import {
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
+  WorkspaceMcpError,
 } from "@t3tools/contracts";
 import {
   HttpRouter,
@@ -166,6 +167,9 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
+import * as WorkspaceMcpAudit from "./mcp/WorkspaceMcpAudit.ts";
+import * as WorkspaceMcpPool from "./mcp/WorkspaceMcpPool.ts";
+import { resolveAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
@@ -3380,6 +3384,8 @@ const layerWsRpc = (
         const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const mcpAppRequests = yield* McpAppRequests.McpAppRequests;
         const mcpSignIn = yield* McpSignIn.McpSignIn;
+        const workspaceMcpPool = yield* Effect.serviceOption(WorkspaceMcpPool.WorkspaceMcpPool);
+        const workspaceMcpAudit = yield* Effect.serviceOption(WorkspaceMcpAudit.WorkspaceMcpAudit);
         const agentMcpServers = yield* AgentMcpServers.AgentMcpServers;
         const analytics = yield* AnalyticsService.AnalyticsService;
         const originProps = clientAnalyticsProps;
@@ -4168,6 +4174,48 @@ const layerWsRpc = (
           [WS_METHODS.mcpGatewaySignInStart]: (input) => mcpSignIn.gatewaySignInStart(input),
           [WS_METHODS.mcpGatewaySignInComplete]: (input) => mcpSignIn.gatewaySignInComplete(input),
           [WS_METHODS.mcpGatewaySignOut]: (input) => mcpSignIn.gatewaySignOut(input),
+          [WS_METHODS.workspaceMcpStatus]: Effect.fn("Ws.workspaceMcpStatus")(function* (input) {
+            const currentSettings = yield* serverSettings.getSettings.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new WorkspaceMcpError({
+                    message: "Unable to read server settings for workspace MCP status.",
+                    cause,
+                  }),
+              ),
+            );
+            const servers = Option.isSome(workspaceMcpPool)
+              ? yield* workspaceMcpPool.value.listWorkspaceStatus(input.projectId)
+              : [];
+            const project = yield* projectService
+              .getById(input.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            const authorizedNames = resolveAgentTools(currentSettings, input.projectId).servers.map(
+              (server) => server.name,
+            );
+            const audit =
+              Option.isSome(project) && Option.isSome(workspaceMcpAudit)
+                ? yield* workspaceMcpAudit.value.scanWorkspace({
+                    projectId: input.projectId,
+                    workspaceRoot: project.value.workspaceRoot,
+                    authorizedServerNames: authorizedNames,
+                  })
+                : undefined;
+            return {
+              projectId: input.projectId,
+              isolationMode: currentSettings.mcpIsolationMode,
+              servers,
+              ...(audit === undefined ? {} : { audit }),
+            };
+          }),
+          [WS_METHODS.workspaceMcpRestart]: (input) =>
+            Option.isSome(workspaceMcpPool)
+              ? workspaceMcpPool.value.restartServer(input.projectId, input.server)
+              : Effect.void,
+          [WS_METHODS.workspaceMcpStop]: (input) =>
+            Option.isSome(workspaceMcpPool)
+              ? workspaceMcpPool.value.stopServer(input.projectId, input.server)
+              : Effect.void,
           [WS_METHODS.providerUploadFeedback]:
             /* Request instrumentation already owns the span; keep this helper in that context. */
             Effect.fnUntraced(

@@ -75,8 +75,11 @@ import {
 import {
   DisabledSkills,
   DisabledSkillsProjectOverride,
+  McpAuditPolicy,
+  McpIsolationMode,
   McpServerConfig,
   McpServerName,
+  McpServerProjectOverride,
   McpServerProjectOverrides,
   McpServers,
 } from "./agentTools.ts";
@@ -1294,6 +1297,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "responseStreamingMode",
   "speechProjectCustomWords",
   "mcpServers",
+  "mcpAuditPolicy",
   "disabledSkills",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
@@ -1338,6 +1342,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   ),
   // Sparse: merged per name over the environment's value, not a replacement.
   mcpServers: ForwardCompatibleOptional(McpServerProjectOverrides),
+  mcpAuditPolicy: Schema.optionalKey(McpAuditPolicy),
   disabledSkills: ForwardCompatibleOptional(DisabledSkillsProjectOverride),
 } satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
@@ -1766,8 +1771,14 @@ export const ServerSettings = Schema.Struct({
 
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
-  /** MCP servers T3 adds to every provider session, keyed by server name. */
+  /** Global MCP registry; in `workspace-strict` mode servers are opt-in per workspace. */
   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Controls whether MCP servers are strictly whitelisted and pooled per workspace. */
+  mcpIsolationMode: McpIsolationMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("workspace-strict" as const)),
+  ),
+  /** Controls how unauthorized project auto-discovery MCP configs are handled. */
+  mcpAuditPolicy: McpAuditPolicy.pipe(Schema.withDecodingDefault(Effect.succeed("block" as const))),
   codexMcpToolApprovals: Schema.Array(CodexMcpToolApproval).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -2490,6 +2501,16 @@ export const ServerSettingsPatch = Schema.Struct({
    * sent back with `valueRedacted` and no value keeps its stored secret.
    */
   mcpServers: Schema.optionalKey(Schema.Record(McpServerName, Schema.NullOr(McpServerConfig))),
+  mcpIsolationMode: Schema.optionalKey(McpIsolationMode),
+  mcpAuditPolicy: Schema.optionalKey(McpAuditPolicy),
+  /** Atomically set or clear a single workspace MCP whitelist entry under the settings write lock. */
+  setProjectMcpServer: Schema.optionalKey(
+    Schema.Struct({
+      projectId: ProjectId,
+      name: McpServerName,
+      server: Schema.NullOr(McpServerProjectOverride),
+    }),
+  ),
   /** Remove just this server under the settings write lock, preserving concurrent project edits. */
   removeProjectMcpServer: Schema.optionalKey(
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
@@ -2555,6 +2576,7 @@ export function requiredScopesForServerSettingsPatch(
   }
   // A project's own server is a command too. Switching an inherited one on or off is a setting.
   if (
+    patch.setProjectMcpServer?.server?.transport !== undefined ||
     Object.values(patch.projectSettingsOverrides ?? {}).some((entry) =>
       Object.values(entry?.mcpServers ?? {}).some((server) => server.transport !== undefined),
     )

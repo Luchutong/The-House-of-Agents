@@ -8,6 +8,7 @@ import {
   type ResolvedMcpServer,
   type ServerProvider,
   type ServerSettings,
+  type SubagentMcpScope,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import {
@@ -19,24 +20,51 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
 
+export interface ResolveAgentToolsOptions {
+  /** Narrowing scope set on a delegated subagent child thread (can only subtract, never add). */
+  readonly subagentMcpScope?: SubagentMcpScope | undefined;
+}
+
+function applySubagentMcpScope(
+  servers: ReadonlyArray<ResolvedMcpServer>,
+  scope: SubagentMcpScope | undefined,
+): ReadonlyArray<ResolvedMcpServer> {
+  if (scope === undefined || scope === "inherit") return servers;
+  if (scope === "none") return [];
+  const allowed = new Set<string>(scope);
+  return servers.filter((server) => allowed.has(server.name));
+}
+
 /**
- * A thread's tools from secret-materialized settings: project overrides, then
- * the thread's own, disabled servers dropped. The fingerprint covers the full
- * config (a rotated secret counts) and is only compared, never sent.
+ * Resolves enabled MCP servers and disabled skills for a thread.
+ * In `workspace-strict` mode, per-thread MCP overrides are ignored and subagents may only narrow via `subagentMcpScope`.
  */
 export function resolveAgentTools(
   settings: ServerSettings,
   projectId: ProjectId | null,
   threadOverrides?: ThreadToolOverrides,
+  options?: ResolveAgentToolsOptions,
 ): McpProviderSessionTools {
+  const strictWorkspace = settings.mcpIsolationMode === "workspace-strict";
+  const effectiveOverrides: ThreadToolOverrides | undefined =
+    strictWorkspace && threadOverrides !== undefined
+      ? threadOverrides.skills === undefined
+        ? undefined
+        : { skills: threadOverrides.skills }
+      : threadOverrides;
   const effective = applyThreadToolOverrides(
     resolveProjectSettings(settings, projectId).settings,
-    threadOverrides,
+    effectiveOverrides,
   );
-  const servers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
+  const workspaceServers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
     .filter(([, server]) => server.enabled)
-    .map(([name, server]) => ({ name, transport: server.transport }))
+    .map(([name, server]) => ({
+      name,
+      transport: server.transport,
+      ...(server.sharing === undefined ? {} : { sharing: server.sharing }),
+    }))
     .toSorted((left, right) => left.name.localeCompare(right.name));
+  const servers = applySubagentMcpScope(workspaceServers, options?.subagentMcpScope);
   // A server T3 itself gives the agent has its own switch; the list only reaches the agent's own.
   const agentServersOff = settings.disabledAgentMcpServers.filter(
     (name) => !isT3McpServer(settings, name),
@@ -80,7 +108,14 @@ export function listAgentTools(input: {
   readonly cwd?: string | undefined;
 }): AgentToolsList {
   const project = resolveProjectSettings(input.settings, input.projectId).settings;
-  const effective = applyThreadToolOverrides(project, input.overrides);
+  const strictWorkspace = input.settings.mcpIsolationMode === "workspace-strict";
+  const effectiveOverrides: ThreadToolOverrides | undefined =
+    strictWorkspace && input.overrides !== undefined
+      ? input.overrides.skills === undefined
+        ? undefined
+        : { skills: input.overrides.skills }
+      : input.overrides;
+  const effective = applyThreadToolOverrides(project, effectiveOverrides);
   const projectEntries =
     input.projectId === null
       ? undefined
@@ -117,6 +152,7 @@ export function listAgentTools(input: {
   }
   return {
     mcpServers,
+    mcpIsolationMode: input.settings.mcpIsolationMode,
     skills: [...skills.values()]
       .map((skill): AgentToolsSkill => ({
         ...skill,

@@ -20,8 +20,9 @@ const provider = (
   skills: ReturnType<typeof skill>[],
 ): ServerProvider => ({ instanceId, skills }) as unknown as ServerProvider;
 
-const settings = {
+const legacySettings = {
   ...DEFAULT_SERVER_SETTINGS,
+  mcpIsolationMode: "legacy" as const,
   mcpServers: {
     github: {
       enabled: false,
@@ -46,10 +47,10 @@ const settings = {
 } satisfies ServerSettings;
 
 describe("listAgentTools", () => {
-  it("shows the thread's switches next to what settings give", () => {
+  it("shows the thread's switches next to what settings give in legacy mode", () => {
     const overrides = { mcpServers: { github: true, docs: false }, skills: { "grill-me": true } };
     const listed = listAgentTools({
-      settings,
+      settings: legacySettings,
       projectId,
       overrides,
       providers: [
@@ -88,14 +89,17 @@ describe("listAgentTools", () => {
     ]);
     // Sessions get the same answer the list shows.
     expect(
-      resolveAgentTools(settings, projectId, overrides).servers.map((server) => server.name),
+      resolveAgentTools(legacySettings, projectId, overrides).servers.map((server) => server.name),
     ).toEqual(["github", "tracker"]);
   });
 });
 
 describe("resolveAgentTools", () => {
   it("turns off only the agents' own servers, never one T3 gives them", () => {
-    const off = { ...settings, disabledAgentMcpServers: ["figma", "docs", "tracker", "figma"] };
+    const off = {
+      ...legacySettings,
+      disabledAgentMcpServers: ["figma", "docs", "tracker", "figma"],
+    };
     const tools = resolveAgentTools(off, projectId);
     expect(tools.disabledAgentMcpServers).toEqual(["figma"]);
     expect(tools.servers.map((server) => server.name)).toEqual(["docs", "tracker"]);
@@ -104,5 +108,44 @@ describe("resolveAgentTools", () => {
     expect(["figma", "docs", "tracker"].filter((name) => isAgentMcpServerOff(off, name))).toEqual([
       "figma",
     ]);
+  });
+
+  it("enforces default-deny workspace whitelist and subagent narrowing in workspace-strict mode", () => {
+    const strictSettings = {
+      ...legacySettings,
+      mcpIsolationMode: "workspace-strict" as const,
+      projectSettingsOverrides: {
+        [projectId]: {
+          mcpServers: {
+            docs: { enabled: true },
+            tracker: {
+              enabled: true,
+              transport: { type: "stdio", command: "tracker-mcp", args: [], env: [] },
+            },
+          },
+        },
+      },
+    } satisfies ServerSettings;
+
+    // Unlisted global server (`github`) stays off, and thread MCP overrides are ignored.
+    const overrides = { mcpServers: { github: true, docs: false }, skills: { "grill-me": true } };
+    expect(
+      resolveAgentTools(strictSettings, projectId, overrides).servers.map((server) => server.name),
+    ).toEqual(["docs", "tracker"]);
+    // Skill overrides still work even when thread MCP overrides are locked to workspace policy.
+    expect(resolveAgentTools(strictSettings, projectId, overrides).disabledSkills).toEqual([]);
+
+    // Another workspace with no whitelist gets zero global servers.
+    expect(resolveAgentTools(strictSettings, ProjectId.make("project-b")).servers).toEqual([]);
+
+    // Subagent MCP scope can narrow ("none" or subset) and never elevate outside workspace whitelist.
+    expect(
+      resolveAgentTools(strictSettings, projectId, undefined, { subagentMcpScope: "none" }).servers,
+    ).toEqual([]);
+    expect(
+      resolveAgentTools(strictSettings, projectId, undefined, {
+        subagentMcpScope: ["docs", "github"],
+      }).servers.map((server) => server.name),
+    ).toEqual(["docs"]);
   });
 });

@@ -75,11 +75,41 @@ export type ResolvedProviderInstanceEnvironment = ReadonlyArray<
 export const ProviderUsageAccess = Schema.Literals(["allowed", "denied"]);
 export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
 
+/**
+ * Operational tier of a provider instance in multi-agent CTF orchestration:
+ * - `primary`: high-throughput main executor (e.g. Claude Code backed by DeepSeek API)
+ * - `escalation`: subscription-backed frontier reasoning expert (e.g. Codex / Antigravity)
+ * - `general`: general-purpose instance
+ */
+export const ProviderInstanceRole = Schema.Literals(["primary", "escalation", "general"]);
+export type ProviderInstanceRole = typeof ProviderInstanceRole.Type;
+
+export const ProviderEscalationDefaults = Schema.Struct({
+  model: Schema.optionalKey(TrimmedNonEmptyString),
+  reasoningEffort: Schema.optionalKey(TrimmedNonEmptyString),
+  description: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ProviderEscalationDefaults = typeof ProviderEscalationDefaults.Type;
+
+export const CORE_CTF_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "codex",
+  "antigravity",
+]);
+
+export function defaultProviderInstanceRole(driver: ProviderDriverKind): ProviderInstanceRole {
+  if (driver === "claudeAgent") return "primary";
+  if (driver === "codex" || driver === "antigravity") return "escalation";
+  return "general";
+}
+
 /** Drivers decode their own config; unknown-driver envelopes round-trip verbatim across versions. */
 export const ProviderInstanceConfig = Schema.Struct({
   driver: ProviderDriverKind,
   displayName: Schema.optional(TrimmedNonEmptyString),
   accentColor: Schema.optional(TrimmedNonEmptyString),
+  role: Schema.optionalKey(ProviderInstanceRole),
+  escalationDefaults: Schema.optionalKey(ProviderEscalationDefaults),
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
   enabled: Schema.optionalKey(Schema.Boolean),
   usageAccess: Schema.optionalKey(ProviderUsageAccess),

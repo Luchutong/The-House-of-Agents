@@ -1,5 +1,7 @@
 import type {
   EnvironmentId,
+  McpAuditPolicy,
+  McpIsolationMode,
   ProjectId,
   ProviderInstanceId,
   ResolvedMcpServer,
@@ -74,6 +76,10 @@ export interface McpProviderSessionConfig {
   readonly mcpProject?:
     | { readonly id: ProjectId; readonly servers: ReadonlySet<string> }
     | undefined;
+  /** Workspace-strict isolation mode and audit policy resolved for this session. */
+  readonly isolationMode?: McpIsolationMode;
+  readonly mcpAuditPolicy?: McpAuditPolicy;
+  readonly workspaceRoot?: string;
   /**
    * Labs MCP gateway: whether T3 must sign this routed server in again before it can serve it.
    * Only then should Settings offer sign-in for a failed startup.

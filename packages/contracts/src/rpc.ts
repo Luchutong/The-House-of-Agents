@@ -11,6 +11,10 @@ import {
   AgentToolsList,
   AgentToolsListError,
   AgentToolsListInput,
+  WorkspaceMcpError,
+  WorkspaceMcpServerActionInput,
+  WorkspaceMcpStatus,
+  WorkspaceMcpStatusInput,
 } from "./agentTools.ts";
 import {
   McpAppCallToolInput,
@@ -580,6 +584,9 @@ export const WS_METHODS = {
   mcpGatewaySignInStart: "mcpGateway.signIn.start",
   mcpGatewaySignInComplete: "mcpGateway.signIn.complete",
   mcpGatewaySignOut: "mcpGateway.signOut",
+  workspaceMcpStatus: "mcp.workspace.status",
+  workspaceMcpRestart: "mcp.workspace.restart",
+  workspaceMcpStop: "mcp.workspace.stop",
   providerMcpSignInComplete: "provider.mcpSignIn.complete",
   providerAuthStart: "provider.auth.start",
   providerConsumeResetCredit: "provider.consumeResetCredit",
@@ -2057,6 +2064,24 @@ const WsMcpGatewaySignOutRpc = Rpc.make(WS_METHODS.mcpGatewaySignOut, {
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsWorkspaceMcpStatusRpc = Rpc.make(WS_METHODS.workspaceMcpStatus, {
+  payload: WorkspaceMcpStatusInput,
+  success: WorkspaceMcpStatus,
+  error: Schema.Union([WorkspaceMcpError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceMcpRestartRpc = Rpc.make(WS_METHODS.workspaceMcpRestart, {
+  payload: WorkspaceMcpServerActionInput,
+  success: Schema.Void,
+  error: Schema.Union([WorkspaceMcpError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceMcpStopRpc = Rpc.make(WS_METHODS.workspaceMcpStop, {
+  payload: WorkspaceMcpServerActionInput,
+  success: Schema.Void,
+  error: Schema.Union([WorkspaceMcpError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeVcsBranchRpc = Rpc.make(WS_METHODS.subscribeVcsBranch, {
   payload: VcsStatusInput,
   success: VcsBranchStatus,
@@ -2981,6 +3006,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsMcpGatewaySignInStartRpc,
   WsMcpGatewaySignInCompleteRpc,
   WsMcpGatewaySignOutRpc,
+  WsWorkspaceMcpStatusRpc,
+  WsWorkspaceMcpRestartRpc,
+  WsWorkspaceMcpStopRpc,
   WsSubscribeVcsStatusRpc,
   WsSubscribeVcsBranchRpc,
   WsVcsRefreshBranchRpc,

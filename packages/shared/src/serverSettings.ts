@@ -436,6 +436,7 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    setProjectMcpServer: setProjectMcpServerPatch,
     removeProjectMcpServer,
     rememberCodexMcpToolApproval,
     revokeCodexMcpToolApprovals,
@@ -743,14 +744,22 @@ export function applyServerSettingsPatch(
     providerHealthRefreshInterval: resolvedBackgroundActivity.providerHealthRefreshInterval,
     backgroundActivityProfile: resolvedBackgroundActivity.profile,
   };
-  const nextWithReplacements = removeProjectMcpServer
+  const afterProjectMcpSet = setProjectMcpServerPatch
     ? setProjectMcpServer(
         updated,
+        setProjectMcpServerPatch.projectId,
+        setProjectMcpServerPatch.name,
+        setProjectMcpServerPatch.server,
+      )
+    : updated;
+  const nextWithReplacements = removeProjectMcpServer
+    ? setProjectMcpServer(
+        afterProjectMcpSet,
         removeProjectMcpServer.projectId,
         removeProjectMcpServer.name,
         null,
       )
-    : updated;
+    : afterProjectMcpSet;
   if (!selectionPatch) {
     return nextWithReplacements;
   }

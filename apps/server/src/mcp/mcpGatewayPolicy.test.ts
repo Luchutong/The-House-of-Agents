@@ -1,10 +1,15 @@
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, McpServerName } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, McpServerName, ProjectId } from "@t3tools/contracts";
 
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 
-const settingsWith = (url: string, authorization: string) => ({
+const settingsWith = (
+  url: string,
+  authorization: string,
+  mcpIsolationMode: "legacy" | "workspace-strict" = "legacy",
+) => ({
   ...DEFAULT_SERVER_SETTINGS,
+  mcpIsolationMode,
   mcpGatewayEnabled: true,
   mcpServers: {
     [McpServerName.make("notes")]: {
@@ -42,5 +47,26 @@ it("allows a route whose config is the configured one with its references expand
   );
   assert.isFalse(
     gatewayStillAllows(settingsWith("${NOTES_URL}", "Token ${TOKEN}"), thread, routed),
+  );
+  // In workspace-strict mode, global registry entries are denied unless whitelisted for the project.
+  const projectA = ProjectId.make("project-a");
+  assert.isFalse(
+    gatewayStillAllows(
+      settingsWith("https://notes.example/mcp", "Bearer abc123", "workspace-strict"),
+      { projectId: projectA },
+      routed,
+    ),
+  );
+  assert.isTrue(
+    gatewayStillAllows(
+      {
+        ...settingsWith("https://notes.example/mcp", "Bearer abc123", "workspace-strict"),
+        projectSettingsOverrides: {
+          [projectA]: { mcpServers: { [McpServerName.make("notes")]: { enabled: true } } },
+        },
+      },
+      { projectId: projectA },
+      routed,
+    ),
   );
 });

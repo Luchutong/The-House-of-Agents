@@ -61,6 +61,7 @@ import {
   legacyAntigravityFamily,
   OPEN_MODEL_ACCESS_RELEASE,
 } from "../acp/AntigravityConfig.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { isLauncherExecutable } from "../localBinaryProbe.ts";
@@ -654,11 +655,19 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const isolateGlobalMcp = Option.isNone(serverSettings)
+        ? true
+        : yield* serverSettings.value.getSettings.pipe(
+            Effect.map((current) => current.mcpIsolationMode === "workspace-strict"),
+            Effect.orElseSucceed(() => true),
+          );
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
         auth,
         userHome,
+        isolateGlobalMcp,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

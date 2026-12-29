@@ -2,6 +2,7 @@ import { graphemePrefix, graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import {
   CommandId,
+  defaultProviderInstanceRole,
   ProviderDriverKind,
   type RunId,
   idleCompactionOf,
@@ -3299,10 +3300,15 @@ const make = Effect.gen(function* () {
               (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
               isFavorite(model),
           });
+          const instanceConfig = settings.providerInstances?.[provider.instanceId];
+          const role = instanceConfig?.role ?? defaultProviderInstanceRole(provider.driver);
+          const escalationDefaults = instanceConfig?.escalationDefaults;
           return {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
             displayName: provider.displayName ?? null,
+            role,
+            ...(escalationDefaults === undefined ? {} : { escalationDefaults }),
             models: listed.map((model) => {
               const options = model.capabilities?.optionDescriptors ?? [];
               return {
@@ -3507,6 +3513,7 @@ const make = Effect.gen(function* () {
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,
+              ...(input.mcpScope === undefined ? {} : { mcpScope: input.mcpScope }),
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
               // Async delegations wake the parent on every child terminal; wait
               // delegations deliver through the blocking tool call until `awaitTask`

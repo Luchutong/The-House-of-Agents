@@ -55,6 +55,12 @@ import { toastManager } from "../ui/toast";
 import { useMcpServerDialog } from "./McpServerDialog";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { SettingsScopeNotice } from "./SettingsScopeNotice";
+import { projectScopeMenuGroups } from "./settingsScopeAxis";
+import {
+  WorkspaceMcpIsolationSection,
+  WorkspaceMcpWhitelistSection,
+} from "./WorkspaceMcpWhitelistSection";
 import {
   classifyMcpServerGroup,
   configOf,
@@ -92,11 +98,9 @@ export function ToolsSettingsPanel() {
   const { environment } = useSettingsScope();
   if (environment === null) {
     return (
-      <SettingsPageContainer>
-        <SettingsSection id="mcp-servers" title={gt`MCP servers`}>
-          {null}
-        </SettingsSection>
-      </SettingsPageContainer>
+      <SettingsScopeNotice target="environment">
+        {gt`Choose an environment to manage MCP servers and workspace isolation.`}
+      </SettingsScopeNotice>
     );
   }
   return (
@@ -107,7 +111,7 @@ export function ToolsSettingsPanel() {
 function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const m = useMessages();
-  const { scope, groups } = useSettingsScope();
+  const { scope, groups, search } = useSettingsScope();
   const navigate = useNavigate();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
   // Changing servers and reading other agents' configs both need the providers permission.
@@ -285,6 +289,41 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
           )}
         </SettingsSection>
       ) : null}
+      {!projectScoped && settings !== null ? (
+        <WorkspaceMcpIsolationSection
+          environmentId={environmentId}
+          settings={settings}
+          canEdit={canWriteSettings}
+          disabledReason={writeDisabledReason}
+        />
+      ) : null}
+      {!projectScoped && settings !== null && projectScopeMenuGroups(groups, search).length > 0 ? (
+        <SettingsSection
+          id="mcp-workspace-whitelists"
+          title={gt`Workspace MCP whitelists`}
+          description={
+            <T>
+              Choose a workspace to authorize specific MCP servers and inspect its active server
+              pool.
+            </T>
+          }
+          variant="plain"
+        >
+          <SettingsScopeNotice inline target="project" />
+        </SettingsSection>
+      ) : null}
+      {projectScoped && settings !== null
+        ? projects.map((project) => (
+            <WorkspaceMcpWhitelistSection
+              key={`whitelist-${project.id}`}
+              environmentId={environmentId}
+              project={project}
+              showPath={projects.length > 1}
+              settings={settings}
+              canWriteSettings={canWriteSettings}
+            />
+          ))
+        : null}
       {projects.map((project) => {
         const own = projectMcpServerConfigs(settings, project.id);
         if (settings === null || Object.keys(own).length === 0) return null;
@@ -322,7 +361,17 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
         signInNext={signInNext}
         onSignInNextHandled={() => setSignInNext(null)}
         sectionId="mcp-servers"
-        title={gt`MCP servers`}
+        title={
+          settings?.mcpIsolationMode === "workspace-strict" ? gt`MCP registry` : gt`MCP servers`
+        }
+        description={
+          settings?.mcpIsolationMode === "workspace-strict" ? (
+            <T>
+              Register MCP servers once here. Enable them per workspace by selecting a project in
+              the sidebar scope picker.
+            </T>
+          ) : undefined
+        }
         headerAction={
           canManage ? (
             <EditControl lockedReason={addLockedReason} disabledReason={editDisabledReason}>

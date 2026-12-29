@@ -58,6 +58,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { buildSideChatCoordinatorContext } from "../mcp/sideChatCoordinatorContext.ts";
 import {
   makeFindRemovedWorktree,
   makeRestoreMissingWorktree,
@@ -3324,6 +3325,26 @@ export const layer: Layer.Layer<
             activeSideChatHandoff === undefined || deferSideChatContext
               ? ""
               : activeSideChatHandoff.summaryText;
+          // Inject asynchronous CTF coordinator context on a side chat's first prompt turn so it
+          // knows its parentThreadId and available escalation experts without slowing down the main thread.
+          const isFirstSideChatPrompt =
+            projection.thread.lineage.sideChat === true &&
+            projection.thread.lineage.parentThreadId !== null &&
+            !compact &&
+            !slashCommand &&
+            (activeSideChatHandoff !== undefined ||
+              projection.runs.every((candidate) => candidate.id === run.id));
+          const sideChatCoordinatorContext = isFirstSideChatPrompt
+            ? buildSideChatCoordinatorContext({
+                parentThreadId: projection.thread.lineage.parentThreadId!,
+                settings: yield* serverSettings.getSettings.pipe(
+                  Effect.orElseSucceed(() => ({ providerInstances: {} })),
+                ),
+                providers: Option.isSome(providerRegistry)
+                  ? yield* providerRegistry.value.getProviders.pipe(Effect.orElseSucceed(() => []))
+                  : [],
+              })
+            : "";
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
           inlineDeliveredHandoffs = [
             ...delivery.inlineHandoffs.map((handoff) =>
@@ -3333,7 +3354,12 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          const context = [
+            delivery.context,
+            sideChatContext,
+            sideChatCoordinatorContext,
+            turnContext,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;

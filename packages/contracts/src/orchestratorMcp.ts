@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
+import { SubagentMcpScope } from "./agentTools.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
   ContextTransferId,
@@ -53,7 +54,12 @@ import {
   ProviderOptionSelectionValue,
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import {
+  ProviderDriverKind,
+  ProviderEscalationDefaults,
+  ProviderInstanceId,
+  ProviderInstanceRole,
+} from "./providerInstance.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
@@ -222,6 +228,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  mcpScope: Schema.optional(
+    SubagentMcpScope.annotate({
+      description:
+        "Narrow workspace MCP access for this subagent: 'inherit' (default, all workspace-authorized MCPs), 'none' (no user MCPs, ideal for pure reasoning/advisor tasks), or an explicit subset of workspace-authorized server names.",
+    }),
+  ),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -761,6 +773,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  role: Schema.optional(ProviderInstanceRole),
+  escalationDefaults: Schema.optional(ProviderEscalationDefaults),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
