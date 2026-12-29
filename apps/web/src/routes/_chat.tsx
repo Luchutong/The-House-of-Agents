@@ -31,7 +31,10 @@ function ChatRouteLayout() {
 }
 
 export const Route = createFileRoute("/_chat")({
-  beforeLoad: async ({ location }) => {
+  beforeLoad: async ({ context, location }) => {
+    if (context.authGateState.status === "requires-auth") {
+      throw redirect({ to: "/pair", replace: true });
+    }
     return { appModalPage: isAppModalPage(location.pathname) };
   },
   component: ChatRouteLayout,
