@@ -59,8 +59,8 @@ export class DesktopPreReadyElectronOptions extends Context.Service<
 
 const LinuxDesktopEntryConfig = Config.all({
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
-  t3Home: trimmedString("T3CODE_HOME"),
-  launcherPath: trimmedString("T3CODE_DESKTOP_LAUNCHER_PATH"),
+  t3Home: trimmedString("HOA_HOME"),
+  launcherPath: trimmedString("HOA_DESKTOP_LAUNCHER_PATH"),
   appImagePath: trimmedString("APPIMAGE"),
   // Silent relaunch flag for Linux AppImage packaging.
   relaunchedByUpdater: trimmedString("APPIMAGE_SILENT_INSTALL"),

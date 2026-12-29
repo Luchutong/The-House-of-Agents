@@ -100,10 +100,9 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  port: Config.Port("T3CODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  hoaPort: Config.Port("HOA_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
   host: Config.String("T3CODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
   hoaHome: Config.String("HOA_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  t3Home: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(
     Config.withDefault(""),
@@ -274,7 +273,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     mode === "web" && devUrl !== undefined ? yield* DevAuthTokenConfig : undefined;
   const explicitBaseDir = resolveOptionPrecedence(
     normalizedFlags.baseDir,
-    Option.fromUndefinedOr(env.hoaHome ?? env.t3Home),
+    Option.fromUndefinedOr(env.hoaHome),
   ).pipe(Option.filter((value) => value.trim().length > 0));
   const baseDir = yield* resolveBaseDir(
     Option.getOrUndefined(
@@ -407,7 +406,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const port = yield* Option.match(
     resolveOptionPrecedence(
       normalizedFlags.port,
-      Option.fromUndefinedOr(env.port),
+      Option.fromUndefinedOr(env.hoaPort),
       Option.fromUndefinedOr(bootstrap?.port),
     ),
     {

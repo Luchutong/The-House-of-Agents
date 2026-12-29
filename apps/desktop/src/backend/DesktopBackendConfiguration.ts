@@ -78,6 +78,9 @@ const emptyBackendObservabilitySettings: BackendObservabilitySettings = {
 };
 
 const DESKTOP_BACKEND_ENV_NAMES = [
+  "HOA_HOME",
+  "HOA_PORT",
+  "T3CODE_HOME",
   "T3CODE_PORT",
   "T3CODE_MODE",
   "T3CODE_NO_BROWSER",
@@ -698,7 +701,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
 
   const parentEnvWithoutT3Home: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (key === "T3CODE_HOME") continue;
+    if (key === "T3CODE_HOME" || key === "HOA_HOME") continue;
     parentEnvWithoutT3Home[key] = value;
   }
   const wslEnv = mergeWslEnv(parentEnvWithoutT3Home.WSLENV, forwardedEnvNames);
@@ -768,11 +771,14 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "~",
       "--exec",
       // Older wsl.exe builds set SHELL to the exec'd program (env); unset it so the server reads the account's shell.
+      // Also unset T3CODE_HOME so an ambient T3 Code env var never redirects The House of Agents into ~/.t3.
       "env",
       "-u",
       "SHELL",
+      "-u",
+      "T3CODE_HOME",
       `PATH=${launchPath}`,
-      ...(preflight.t3Home === null ? [] : [`T3CODE_HOME=${preflight.t3Home}`]),
+      ...(preflight.t3Home === null ? [] : [`HOA_HOME=${preflight.t3Home}`]),
       ...command,
       "--bootstrap-fd",
       "0",
