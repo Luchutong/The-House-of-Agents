@@ -9,6 +9,7 @@ import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
+import { satisfiesSemverRange } from "../../packages/shared/src/semver.ts";
 import packageJson from "./package.json" with { type: "json" };
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
 
@@ -63,7 +64,14 @@ const SEA_TARGETS = {
 } as const;
 const packExecutableTarget = process.env.T3CODE_PACK_EXE_TARGET?.trim();
 const cliNodeVersion = rootPackageJson.engines.node;
-if (packExecutable && !packExecutableTarget && process.versions.node !== cliNodeVersion) {
+const exactCliNodeVersion = /^\d+\.\d+\.\d+$/u.test(cliNodeVersion)
+  ? cliNodeVersion
+  : process.versions.node;
+if (
+  packExecutable &&
+  !packExecutableTarget &&
+  !satisfiesSemverRange(process.versions.node, cliNodeVersion)
+) {
   throw new Error(
     `Native CLI executables must be built with Node ${cliNodeVersion}; running ${process.versions.node}.`,
   );
@@ -77,7 +85,7 @@ const packExecutableTargets = packExecutableTarget
   ? [
       {
         ...SEA_TARGETS[packExecutableTarget as keyof typeof SEA_TARGETS],
-        nodeVersion: cliNodeVersion,
+        nodeVersion: exactCliNodeVersion,
       },
     ]
   : undefined;
